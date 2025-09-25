@@ -1,5 +1,14 @@
 # Model hyperparameters
 
+# General Configuration
+target_column: "risk_score"
+
+# Model Trainer Configuration
+ModelTrainer:
+  base_model: "random_forest"
+  metric_threshold: 0.6
+  overfitting_threshold: 0.02
+
 # Random Forest parameters
 random_forest:
   n_estimators: 100

@@ -7,173 +7,232 @@ and running the complete ML pipeline.
 
 import sys
 import os
-sys.path.append(os.path.join(os.path.dirname(__file__), 'src'))
+import argparse
+from pathlib import Path
 
-from src.supply_chain_risk_prediction.data.synthetic_data import SyntheticDataGenerator
-from src.supply_chain_risk_prediction.models.risk_scorer import SupplyChainRiskScorer
-import pandas as pd
-import numpy as np
-from datetime import datetime
-import logging
+# Add the src directory to the path
+project_root = Path(__file__).parent
+sys.path.append(str(project_root / "src"))
 
-# Add project paths
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+try:
+    from supply_chain_risk_prediction.pipelines.training_pipeline import TrainingPipeline
+    from supply_chain_risk_prediction.pipelines.prediction_pipeline import PredictionPipeline, CustomDataPredictor
+    from supply_chain_risk_prediction.logging import logger
+    from supply_chain_risk_prediction.config.configuration import ConfigurationManager
+    from supply_chain_risk_prediction.constants import *
+except ImportError as e:
+    print(f"Import Error: {e}")
+    print("Please ensure you're running from the project root directory")
+    sys.exit(1)
 
-# Import our modules
-from models.risk_scorer import SupplyChainRiskScorer
-from data.synthetic_data import SyntheticDataGenerator
-from nlp.text_processor import SupplyChainNLP, create_sample_news_data
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
+def run_training_pipeline():
+    """Run the complete training pipeline"""
+    try:
+        logger.info("="*80)
+        logger.info("🚢 SUPPLY CHAIN RISK PREDICTION - TRAINING MODE")
+        logger.info("="*80)
+        
+        # Initialize and run training pipeline
+        training_pipeline = TrainingPipeline()
+        pipeline_artifact = training_pipeline.run_pipeline()
+        
+        if pipeline_artifact.pipeline_status:
+            logger.info("✅ Training pipeline completed successfully!")
+            logger.info(f"📊 Final Model R2 Score: {pipeline_artifact.pipeline_metrics['final_r2_score']:.4f}")
+            logger.info(f"💾 Model saved to: {pipeline_artifact.final_model_path}")
+            return True
+        else:
+            logger.error("❌ Training pipeline failed - model not accepted")
+            return False
+            
+    except Exception as e:
+        logger.error(f"❌ Training pipeline error: {str(e)}")
+        return False
+
+
+def run_prediction_demo():
+    """Run a prediction demo with sample data"""
+    try:
+        logger.info("="*80)
+        logger.info("� SUPPLY CHAIN RISK PREDICTION - PREDICTION DEMO")
+        logger.info("="*80)
+        
+        # Sample supplier data
+        sample_suppliers = [
+            {
+                'supplier_id': 'SUP_001',
+                'supplier_name': 'Global Manufacturing Co',
+                'country': 'China',
+                'supplier_tier': 'Tier_1',
+                'financial_health_score': 65.0,
+                'delivery_performance': 78.0,
+                'quality_score': 82.0,
+                'price_volatility': 4.2,
+                'geopolitical_risk': 7.5,
+                'weather_impact_score': 6.1,
+                'lead_time_days': 45.0,
+                'inventory_turnover': 5.2
+            },
+            {
+                'supplier_id': 'SUP_002', 
+                'supplier_name': 'Precision Parts Ltd',
+                'country': 'Germany',
+                'supplier_tier': 'Tier_2',
+                'financial_health_score': 88.0,
+                'delivery_performance': 92.0,
+                'quality_score': 89.0,
+                'price_volatility': 1.8,
+                'geopolitical_risk': 2.1,
+                'weather_impact_score': 2.5,
+                'lead_time_days': 18.0,
+                'inventory_turnover': 11.3
+            },
+            {
+                'supplier_id': 'SUP_003',
+                'supplier_name': 'Emerging Tech Supplies',
+                'country': 'India',
+                'supplier_tier': 'Tier_3',
+                'financial_health_score': 45.0,
+                'delivery_performance': 62.0,
+                'quality_score': 71.0,
+                'price_volatility': 6.8,
+                'geopolitical_risk': 8.2,
+                'weather_impact_score': 7.8,
+                'lead_time_days': 52.0,
+                'inventory_turnover': 3.1
+            }
+        ]
+        
+        # Initialize custom predictor
+        predictor = CustomDataPredictor()
+        
+        logger.info("📋 Analyzing sample suppliers...")
+        
+        for supplier in sample_suppliers:
+            logger.info(f"\n🏭 Analyzing: {supplier['supplier_name']} ({supplier['supplier_id']})")
+            
+            # Validate input data
+            validation = predictor.validate_input_data(supplier)
+            if not validation['valid']:
+                logger.warning(f"⚠️  Data validation issues: {validation['errors']}")
+                continue
+            
+            # Make prediction
+            try:
+                result = predictor.predict_from_dict(supplier)
+                
+                logger.info(f"📊 Risk Score: {result['risk_score']:.2f}/100")
+                logger.info(f"🎯 Risk Category: {result['risk_category']}")
+                
+                if result.get('key_risk_factors'):
+                    logger.info(f"⚠️  Key Risk Factors: {', '.join(result['key_risk_factors'])}")
+                
+                if result.get('recommendations'):
+                    logger.info(f"💡 Recommendations: {result['recommendations'][0]}")
+                    
+            except Exception as e:
+                logger.error(f"❌ Prediction failed for {supplier['supplier_id']}: {str(e)}")
+        
+        logger.info("\n✅ Prediction demo completed!")
+        return True
+        
+    except Exception as e:
+        logger.error(f"❌ Prediction demo error: {str(e)}")
+        return False
+
+
+def show_system_info():
+    """Show system information and configuration"""
+    try:
+        config_manager = ConfigurationManager()
+        
+        logger.info("="*80)
+        logger.info("ℹ️  SYSTEM INFORMATION")
+        logger.info("="*80)
+        
+        logger.info(f"📁 Project Directory: {project_root}")
+        logger.info(f"📊 Artifacts Directory: {config_manager.config.artifacts_root}")
+        logger.info(f"🎯 Target Column: {TARGET_COLUMN}")
+        logger.info(f"📈 Features: {len(ALL_FEATURES)} total ({len(NUMERICAL_FEATURES)} numerical, {len(CATEGORICAL_FEATURES)} categorical)")
+        logger.info(f"🎲 Random State: {RANDOM_STATE}")
+        logger.info(f"✂️  Test Size: {TEST_SIZE}")
+        
+        # Check if model exists
+        model_paths = [
+            project_root / "artifacts" / "model_trainer" / "trained_model.pkl",
+            project_root / "artifacts" / "data_transformation" / "preprocessor.pkl"
+        ]
+        
+        for path in model_paths:
+            if path.exists():
+                logger.info(f"✅ Found: {path.name}")
+            else:
+                logger.info(f"❌ Missing: {path.name}")
+                
+        return True
+        
+    except Exception as e:
+        logger.error(f"❌ Error showing system info: {str(e)}")
+        return False
 
 
 def main():
-    """Main function to demonstrate the supply chain risk prediction system."""
+    """Main function with command line interface"""
+    parser = argparse.ArgumentParser(
+        description="Supply Chain Risk Prediction System",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python main.py --train              # Run training pipeline
+  python main.py --predict            # Run prediction demo
+  python main.py --info               # Show system information
+  python main.py --all                # Run everything (train + predict)
+        """
+    )
     
-    print("=" * 80)
-    print("🚢 DYNAMIC SUPPLY CHAIN RISK PREDICTION SYSTEM - PHASE 4")
-    print("=" * 80)
-    print()
+    parser.add_argument('--train', action='store_true', help='Run training pipeline')
+    parser.add_argument('--predict', action='store_true', help='Run prediction demo')
+    parser.add_argument('--info', action='store_true', help='Show system information')
+    parser.add_argument('--all', action='store_true', help='Run complete pipeline (train + predict)')
     
-    # Step 1: Generate Synthetic Training Data
-    print("📊 Step 1: Generating Synthetic Training Data")
-    print("-" * 50)
+    args = parser.parse_args()
     
-    data_generator = SyntheticDataGenerator(seed=42)
+    # If no arguments provided, show help and run system info
+    if not any([args.train, args.predict, args.info, args.all]):
+        parser.print_help()
+        print("\n" + "="*50)
+        print("Running system information by default...")
+        print("="*50)
+        return show_system_info()
     
-    # Generate training data
-    print("Generating training dataset...")
-    train_data = data_generator.generate_comprehensive_dataset(n_samples=2000)
+    success = True
     
-    print(f"✅ Generated training data: {train_data.shape}")
-    print(f"   - Disruption rate: {train_data['disruption_occurred'].mean():.2%}")
-    print(f"   - Average risk score: {train_data['risk_score'].mean():.3f}")
-    print()
-    
-    # Step 2: Train Risk Scoring Models
-    print("🤖 Step 2: Training AI/ML Risk Scoring Models")
-    print("-" * 50)
-    
-    risk_scorer = SupplyChainRiskScorer(model_type='ensemble')
-    
-    print("Training ensemble models (RandomForest, XGBoost, Logistic Regression)...")
-    training_results = risk_scorer.train(train_data, target_column='disruption_risk')
-    
-    print("✅ Model Training Results:")
-    for model_name, metrics in training_results.items():
-        print(f"   - {model_name}: Test Accuracy = {metrics['test_accuracy']:.3f}, CV Score = {metrics['cv_mean']:.3f}±{metrics['cv_std']:.3f}")
-    print()
-    
-    # Step 3: Test Predictions on New Data
-    print("🎯 Step 3: Testing Risk Predictions")
-    print("-" * 50)
-    
-    # Generate test data
-    test_data = data_generator.generate_comprehensive_dataset(n_samples=100)
-    
-    # Make predictions
-    predictions = risk_scorer.predict_risk(test_data)
-    composite_scores = risk_scorer.calculate_composite_risk_score(predictions)
-    
-    print("✅ Risk Prediction Results:")
-    print(f"   - Test samples processed: {len(test_data)}")
-    print(f"   - Average predicted risk: {composite_scores.mean():.3f}")
-    print(f"   - High risk predictions (>0.7): {(composite_scores > 0.7).sum()}")
-    print()
-    
-    # Show top risk predictions
-    top_risks = test_data.copy()
-    top_risks['predicted_risk'] = composite_scores
-    top_risks = top_risks.nlargest(3, 'predicted_risk')
-    
-    print("🚨 Top 3 Highest Risk Predictions:")
-    for idx, (_, row) in enumerate(top_risks.iterrows(), 1):
-        print(f"   {idx}. Risk Score: {row['predicted_risk']:.3f}")
-        print(f"      Location: {row['country']} - {row.get('origin_port', 'N/A')}")
-        print(f"      Factors: Weather={row['weather_severity']:.1f}, Political={row['political_stability']:.1f}")
-        print()
-    
-    # Step 4: NLP Text Analysis
-    print("📝 Step 4: NLP Risk Signal Extraction")
-    print("-" * 50)
-    
-    nlp_processor = SupplyChainNLP()
-    
-    # Process sample news articles
-    sample_articles = create_sample_news_data()
-    processed_articles = nlp_processor.process_news_articles(sample_articles)
-    
-    print(f"✅ Processed {len(processed_articles)} news articles")
-    print(f"   - Average relevance score: {processed_articles['supply_chain_relevance'].mean():.3f}")
-    print(f"   - Average risk score: {processed_articles['risk_score'].mean():.3f}")
-    
-    # Generate alerts from text analysis
-    alerts = nlp_processor.generate_risk_alerts(processed_articles, risk_threshold=0.4)
-    print(f"   - Generated {len(alerts)} risk alerts")
-    print()
-    
-    # Show sample alerts
-    if alerts:
-        print("🚨 Sample Risk Alerts from News Analysis:")
-        for i, alert in enumerate(alerts[:2], 1):
-            print(f"   Alert {i}: {alert['severity']} Risk (Score: {alert['risk_score']:.3f})")
-            print(f"      Locations: {', '.join(alert['locations']) if alert['locations'] else 'Global'}")
-            print(f"      Risk Factors: {', '.join(alert['risk_factors'][:3])}")
-            print(f"      Summary: {alert['summary'][:100]}...")
-            print()
-    
-    # Step 5: Feature Importance Analysis
-    print("📈 Step 5: Model Insights and Feature Importance")
-    print("-" * 50)
-    
-    feature_importance = risk_scorer.get_feature_importance()
-    
-    print("✅ Top Risk Factors by Model:")
-    for model_name, features in feature_importance.items():
-        if features:
-            top_features = sorted(features.items(), key=lambda x: x[1], reverse=True)[:5]
-            print(f"   {model_name}:")
-            for feature, importance in top_features:
-                print(f"      - {feature}: {importance:.3f}")
-            print()
-    
-    # Step 6: Summary Statistics
-    print("📋 Step 6: System Performance Summary")
-    print("-" * 50)
-    
-    print("✅ Phase 4 Implementation Status:")
-    print("   ✓ Risk Scoring Models: Ensemble ML models trained and tested")
-    print("   ✓ Synthetic Data Generation: Realistic historical data created")
-    print("   ✓ NLP Pipeline: Text analysis for risk signal extraction")
-    print("   ✓ Feature Engineering: Advanced risk factor computation")
-    print("   ✓ Prediction System: Real-time risk scoring capability")
-    print()
-    
-    print("🎯 Key Metrics:")
-    print(f"   - Model Accuracy: {max([r['test_accuracy'] for r in training_results.values()]):.1%}")
-    print(f"   - Data Points Processed: {len(train_data) + len(test_data):,}")
-    print(f"   - Text Sources Analyzed: {len(processed_articles)}")
-    print(f"   - Risk Alerts Generated: {len(alerts)}")
-    print()
-    
-    print("🚀 Next Steps for Phase 5 & 6:")
-    print("   - Build interactive dashboard UI")
-    print("   - Implement real-time data feeds")
-    print("   - Add geographic visualization")
-    print("   - Integrate BL number lookup")
-    print("   - Conduct end-to-end testing")
-    print()
-    
-    print("=" * 80)
-    print("✅ PHASE 4 DEMONSTRATION COMPLETE - 50% OF PROJECT MILESTONE ACHIEVED!")
-    print("=" * 80)
+    try:
+        if args.info or args.all:
+            success &= show_system_info()
+            
+        if args.train or args.all:
+            success &= run_training_pipeline()
+            
+        if args.predict or args.all:
+            success &= run_prediction_demo()
+            
+        if success:
+            logger.info("🎉 All operations completed successfully!")
+            return 0
+        else:
+            logger.error("💥 Some operations failed!")
+            return 1
+            
+    except KeyboardInterrupt:
+        logger.info("\n⏹️  Operation cancelled by user")
+        return 1
+    except Exception as e:
+        logger.error(f"💥 Unexpected error: {str(e)}")
+        return 1
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:
-        logger.error(f"Error running main application: {e}")
-        import traceback
-        traceback.print_exc()
+    import sys
+    sys.exit(main())

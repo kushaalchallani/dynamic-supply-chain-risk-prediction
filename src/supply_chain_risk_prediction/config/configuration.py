@@ -77,8 +77,8 @@ class ConfigurationManager:
             train_data_path=Path(config.train_data_path),
             test_data_path=Path(config.test_data_path),
             model_name=config.model_name,
-            target_column=params.target_column,
-            expected_accuracy=params.expected_accuracy,
+            target_column=TARGET_COLUMN,
+            expected_accuracy=0.6,  # Default minimum accuracy threshold
             trained_model_file_path=Path(config.trained_model_file_path)
         )
         
