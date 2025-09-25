@@ -1,0 +1,268 @@
+import os
+import pandas as pd
+import numpy as np
+from pathlib import Path
+from supply_chain_risk_prediction.logging import logger
+from supply_chain_risk_prediction.entity.config_entity import RiskPredictorConfig
+from supply_chain_risk_prediction.utils.common import load_bin
+import json
+
+
+class RiskPredictor:
+    """Risk predictor component for supply chain risk prediction"""
+    
+    def __init__(self, config: RiskPredictorConfig):
+        self.config = config
+        self.model = None
+        self.preprocessor = None
+        self.label_encoders = {}
+        self.feature_names = [
+            'financial_health_score', 'delivery_performance', 'quality_score',
+            'price_volatility', 'geopolitical_risk', 'weather_impact_score',
+            'lead_time_days', 'inventory_turnover', 'country', 'supplier_tier'
+        ]
+    
+    def load_model_and_preprocessor(self):
+        """Load trained model and preprocessor"""
+        try:
+            logger.info("Loading trained model and preprocessor")
+            
+            # Load model
+            self.model = load_bin(self.config.model_path)
+            
+            # Load preprocessor
+            self.preprocessor = load_bin(self.config.preprocessor_path)
+            
+            # Load label encoders
+            preprocessor_dir = os.path.dirname(self.config.preprocessor_path)
+            
+            # Try to load country and supplier_tier encoders
+            for feature in ['country', 'supplier_tier']:
+                encoder_path = os.path.join(preprocessor_dir, f"{feature}_encoder.pkl")
+                if os.path.exists(encoder_path):
+                    self.label_encoders[feature] = load_bin(encoder_path)
+            
+            logger.info("Model and preprocessor loaded successfully")
+            
+        except Exception as e:
+            logger.error(f"Error loading model and preprocessor: {str(e)}")
+            raise e
+    
+    def preprocess_input(self, input_data):
+        """Preprocess input data for prediction"""
+        try:
+            # Convert to DataFrame if it's not already
+            if isinstance(input_data, dict):
+                input_df = pd.DataFrame([input_data])
+            elif isinstance(input_data, pd.DataFrame):
+                input_df = input_data.copy()
+            else:
+                raise ValueError("Input data must be a dictionary or DataFrame")
+            
+            logger.info(f"Input data shape: {input_df.shape}")
+            logger.info(f"Input columns: {input_df.columns.tolist()}")
+            
+            # Ensure all required features are present
+            missing_features = set(self.feature_names) - set(input_df.columns)
+            if missing_features:
+                logger.warning(f"Missing features: {missing_features}")
+                # Fill missing features with default values
+                for feature in missing_features:
+                    if feature in ['financial_health_score', 'delivery_performance', 'quality_score']:
+                        input_df[feature] = 75.0
+                    elif feature in ['price_volatility', 'geopolitical_risk', 'weather_impact_score']:
+                        input_df[feature] = 5.0
+                    elif feature == 'lead_time_days':
+                        input_df[feature] = 30.0
+                    elif feature == 'inventory_turnover':
+                        input_df[feature] = 6.0
+                    elif feature == 'country':
+                        input_df[feature] = 'USA'
+                    elif feature == 'supplier_tier':
+                        input_df[feature] = 'Tier_1'
+            
+            # Handle missing values in existing features
+            numerical_features = [
+                'financial_health_score', 'delivery_performance', 'quality_score',
+                'price_volatility', 'geopolitical_risk', 'weather_impact_score',
+                'lead_time_days', 'inventory_turnover'
+            ]
+            
+            for feature in numerical_features:
+                if feature in input_df.columns:
+                    input_df[feature] = input_df[feature].fillna(input_df[feature].median())
+            
+            # Encode categorical features
+            categorical_features = ['country', 'supplier_tier']
+            for feature in categorical_features:
+                if feature in input_df.columns and feature in self.label_encoders:
+                    try:
+                        input_df[feature] = self.label_encoders[feature].transform(input_df[feature].astype(str))
+                    except ValueError as e:
+                        logger.warning(f"Unknown category in {feature}: {e}")
+                        # Use the first category as default
+                        input_df[feature] = 0
+            
+            # Select and order features
+            X = input_df[self.feature_names]
+            
+            # Scale features using preprocessor
+            X_scaled = X.copy()
+            X_scaled[numerical_features] = self.preprocessor.transform(X[numerical_features])
+            
+            return X_scaled
+            
+        except Exception as e:
+            logger.error(f"Error preprocessing input data: {str(e)}")
+            raise e
+    
+    def predict_risk_score(self, input_data):
+        """Predict risk score for given input data"""
+        try:
+            # Load model if not already loaded
+            if self.model is None:
+                self.load_model_and_preprocessor()
+            
+            # Preprocess input data
+            X_processed = self.preprocess_input(input_data)
+            
+            # Make prediction
+            risk_scores = self.model.predict(X_processed)
+            
+            # Ensure scores are within valid range
+            risk_scores = np.clip(risk_scores, 0, 100)
+            
+            logger.info(f"Risk prediction completed for {len(risk_scores)} samples")
+            
+            return risk_scores
+            
+        except Exception as e:
+            logger.error(f"Error predicting risk score: {str(e)}")
+            raise e
+    
+    def predict_risk_category(self, risk_scores):
+        """Convert risk scores to categories"""
+        try:
+            categories = []
+            for score in risk_scores:
+                if score <= 33:
+                    categories.append("Low")
+                elif score <= 66:
+                    categories.append("Medium")
+                else:
+                    categories.append("High")
+            
+            return categories
+            
+        except Exception as e:
+            logger.error(f"Error categorizing risk scores: {str(e)}")
+            raise e
+    
+    def get_risk_insights(self, input_data, risk_score):
+        """Generate risk insights and recommendations"""
+        try:
+            insights = {
+                'risk_score': float(risk_score),
+                'risk_category': self.predict_risk_category([risk_score])[0],
+                'key_risk_factors': [],
+                'recommendations': []
+            }
+            
+            # Convert input_data to dict if it's DataFrame
+            if isinstance(input_data, pd.DataFrame):
+                data_dict = input_data.iloc[0].to_dict()
+            else:
+                data_dict = input_data
+            
+            # Analyze key risk factors
+            if data_dict.get('financial_health_score', 75) < 50:
+                insights['key_risk_factors'].append("Poor financial health")
+                insights['recommendations'].append("Monitor supplier financial stability closely")
+            
+            if data_dict.get('delivery_performance', 85) < 70:
+                insights['key_risk_factors'].append("Poor delivery performance")
+                insights['recommendations'].append("Develop backup suppliers or increase safety stock")
+            
+            if data_dict.get('quality_score', 80) < 60:
+                insights['key_risk_factors'].append("Quality issues")
+                insights['recommendations'].append("Implement quality improvement programs")
+            
+            if data_dict.get('geopolitical_risk', 5) > 7:
+                insights['key_risk_factors'].append("High geopolitical risk")
+                insights['recommendations'].append("Diversify supplier base across different regions")
+            
+            if data_dict.get('lead_time_days', 30) > 60:
+                insights['key_risk_factors'].append("Long lead times")
+                insights['recommendations'].append("Consider local suppliers or increase inventory buffers")
+            
+            if data_dict.get('price_volatility', 2) > 5:
+                insights['key_risk_factors'].append("High price volatility")
+                insights['recommendations'].append("Negotiate price stabilization mechanisms")
+            
+            # Add general recommendations based on risk category
+            if insights['risk_category'] == "High":
+                insights['recommendations'].extend([
+                    "Immediate supplier review required",
+                    "Develop contingency plans",
+                    "Consider supplier audit"
+                ])
+            elif insights['risk_category'] == "Medium":
+                insights['recommendations'].extend([
+                    "Monitor supplier performance closely",
+                    "Consider supplier development programs"
+                ])
+            else:
+                insights['recommendations'].append("Continue regular monitoring")
+            
+            return insights
+            
+        except Exception as e:
+            logger.error(f"Error generating risk insights: {str(e)}")
+            raise e
+    
+    def predict_batch(self, input_file_path, output_file_path):
+        """Predict risk scores for batch of suppliers"""
+        try:
+            logger.info(f"Starting batch prediction for {input_file_path}")
+            
+            # Read input data
+            input_df = pd.read_csv(input_file_path)
+            
+            # Make predictions
+            risk_scores = self.predict_risk_score(input_df)
+            risk_categories = self.predict_risk_category(risk_scores)
+            
+            # Add predictions to dataframe
+            result_df = input_df.copy()
+            result_df['predicted_risk_score'] = risk_scores
+            result_df['predicted_risk_category'] = risk_categories
+            
+            # Save results
+            result_df.to_csv(output_file_path, index=False)
+            
+            logger.info(f"Batch prediction completed. Results saved to {output_file_path}")
+            
+            return output_file_path
+            
+        except Exception as e:
+            logger.error(f"Error in batch prediction: {str(e)}")
+            raise e
+    
+    def predict_single(self, supplier_data):
+        """Predict risk for a single supplier with detailed insights"""
+        try:
+            logger.info("Starting single supplier risk prediction")
+            
+            # Make prediction
+            risk_score = self.predict_risk_score(supplier_data)[0]
+            
+            # Get insights
+            insights = self.get_risk_insights(supplier_data, risk_score)
+            
+            logger.info(f"Risk prediction completed. Score: {risk_score:.2f}, Category: {insights['risk_category']}")
+            
+            return insights
+            
+        except Exception as e:
+            logger.error(f"Error in single prediction: {str(e)}")
+            raise e

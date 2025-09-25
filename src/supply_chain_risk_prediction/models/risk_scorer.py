@@ -1,53 +1,37 @@
-"""
-Supply Chain Risk Scoring Model
-
-This module implements the core risk scoring functionality for supply chain disruption prediction.
-It includes feature engineering, model training, and risk score calculation.
-"""
-
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-from sklearn.model_selection import train_test_split, cross_val_score
-from sklearn.metrics import classification_report, confusion_matrix
-import xgboost as xgb
-import joblib
-import logging
-from datetime import datetime, timedelta
-from typing import Dict, List, Tuple, Optional, Any
-import warnings
-warnings.filterwarnings('ignore')
-
-# Configure logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from typing import Dict, List, Tuple, Any
+from sklearn.preprocessing import MinMaxScaler
+from supply_chain_risk_prediction.logging import logger
+from supply_chain_risk_prediction.constants import *
 
 
-class SupplyChainRiskScorer:
-    """
-    Main class for supply chain risk prediction and scoring.
+class RiskScorer:
+    """Advanced risk scoring system for supply chain analysis"""
     
-    Handles feature engineering, model training, and risk score calculation
-    for supply chain disruption events.
-    """
-    
-    def __init__(self, model_type: str = 'ensemble'):
+    def __init__(self, weights: Dict[str, float] = None):
         """
-        Initialize the risk scorer.
+        Initialize Risk Scorer with feature weights
         
         Args:
-            model_type (str): Type of model to use ('rf', 'xgb', 'logistic', 'ensemble')
+            weights: Dictionary of feature weights for risk calculation
         """
-        self.model_type = model_type
-        self.models = {}
-        self.scaler = StandardScaler()
-        self.label_encoders = {}
-        self.feature_columns = []
-        self.is_trained = False
+        self.weights = weights or self._get_default_weights()
+        self.scaler = MinMaxScaler()
+        self.risk_factors = {}
         
-        # Risk scoring parameters
+    def _get_default_weights(self) -> Dict[str, float]:
+        """Get default weights for risk factors"""
+        return {
+            'financial_health_score': -0.25,  # Negative because higher is better
+            'delivery_performance': -0.20,
+            'quality_score': -0.15,
+            'price_volatility': 0.15,  # Positive because higher volatility = higher risk
+            'geopolitical_risk': 0.10,
+            'weather_impact_score': 0.08,
+            'lead_time_days': 0.12,
+            'inventory_turnover': -0.05
+        }
         self.risk_weights = {
             'weather': 0.25,
             'geopolitical': 0.30,
