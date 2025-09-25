@@ -1,0 +1,59 @@
+# Model hyperparameters
+
+# Random Forest parameters
+random_forest:
+  n_estimators: 100
+  max_depth: 10
+  min_samples_split: 5
+  min_samples_leaf: 2
+  random_state: 42
+
+# XGBoost parameters  
+xgboost:
+  n_estimators: 100
+  max_depth: 6
+  learning_rate: 0.1
+  subsample: 0.8
+  colsample_bytree: 0.8
+  random_state: 42
+
+# Logistic Regression parameters
+logistic_regression:
+  max_iter: 1000
+  C: 1.0
+  random_state: 42
+
+# Gradient Boosting parameters
+gradient_boosting:
+  n_estimators: 100
+  max_depth: 6
+  learning_rate: 0.1
+  subsample: 0.8
+  random_state: 42
+
+# Data generation parameters
+synthetic_data:
+  train_samples: 5000
+  test_samples: 1000
+  validation_samples: 500
+  random_seed: 42
+
+# Feature engineering parameters
+feature_engineering:
+  weather_weight: 0.25
+  political_weight: 0.30
+  supplier_weight: 0.20
+  distance_weight: 0.15
+  volume_weight: 0.10
+
+# NLP parameters
+nlp_params:
+  max_features: 5000
+  ngram_range: [1, 2]
+  sentiment_model: "textblob"
+  
+# Anomaly detection parameters
+anomaly_detection:
+  contamination: 0.1
+  n_neighbors: 20
+  method: "isolation_forest"
