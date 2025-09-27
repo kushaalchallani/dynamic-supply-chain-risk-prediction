@@ -110,15 +110,15 @@ def run_prediction_demo():
         # Initialize custom predictor
         predictor = CustomDataPredictor()
         
-        logger.info("📋 Analyzing sample suppliers...")
+        logger.info("Analyzing sample suppliers...")
         
         for supplier in sample_suppliers:
-            logger.info(f"\n🏭 Analyzing: {supplier['supplier_name']} ({supplier['supplier_id']})")
+            logger.info(f"\nAnalyzing: {supplier['supplier_name']} ({supplier['supplier_id']})")
             
             # Validate input data
             validation = predictor.validate_input_data(supplier)
             if not validation['valid']:
-                logger.warning(f"⚠️  Data validation issues: {validation['errors']}")
+                logger.warning(f"Data validation issues: {validation['errors']}")
                 continue
             
             # Make prediction
@@ -129,10 +129,10 @@ def run_prediction_demo():
                 logger.info(f"Risk Category: {result['risk_category']}")
                 
                 if result.get('key_risk_factors'):
-                    logger.info(f"⚠️  Key Risk Factors: {', '.join(result['key_risk_factors'])}")
+                    logger.info(f"Key Risk Factors: {', '.join(result['key_risk_factors'])}")
                 
                 if result.get('recommendations'):
-                    logger.info(f"💡 Recommendations: {result['recommendations'][0]}")
+                    logger.info(f"Recommendations: {result['recommendations'][0]}")
                     
             except Exception as e:
                 logger.error(f"Prediction failed for {supplier['supplier_id']}: {str(e)}")
