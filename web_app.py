@@ -14,423 +14,49 @@ import json
 import traceback
 import re
 import random
+import logging
+
+app = Flask(__name__)
+CORS(app)
+
+# Set up logger
+logger = logging.getLogger("supply_chain_risk_api")
+logger.setLevel(logging.INFO)
+handler = logging.StreamHandler()
+formatter = logging.Formatter('[%(asctime)s] %(levelname)s in %(module)s: %(message)s')
+handler.setFormatter(formatter)
+logger.addHandler(handler)
+
+# Refactor: import analysis services
+try:
+    from app_core.services.analysis import extract_supplier_or_route
+except Exception:
+    extract_supplier_or_route = None  # Fallback if module not available
 
 # Add the src directory to the path
 project_root = Path(__file__).parent
 sys.path.append(str(project_root / "src"))
 
-try:
-    from src.supply_chain_risk_prediction.pipelines.prediction_pipeline import CustomDataPredictor
-    from src.supply_chain_risk_prediction.logging import logger
-except ImportError as e:
-    print(f"Import Error: {e}")
-    print("Please ensure you're running from the project root directory")
-    sys.exit(1)
-
-# Initialize Flask app
-app = Flask(__name__, static_folder='static', template_folder='templates')
-CORS(app)  # Enable CORS for all routes
-
-# Initialize the prediction system
-predictor = None
-
-def initialize_predictor():
-    """Initialize the ML prediction system"""
-    global predictor
+# Basic pages
+@app.route('/', endpoint='index')
+def root_index():
+    # Prefer index.html if present, otherwise risk_analysis.html
     try:
-        logger.info("Initializing Supply Chain Risk Predictor API...")
-        predictor = CustomDataPredictor()
-        logger.info("Predictor initialized successfully!")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to initialize predictor: {str(e)}")
-        return False
+        return render_template('index.html')
+    except Exception:
+        return render_template('risk_analysis.html')
 
-@app.route('/')
-def index():
-    """Serve the main HTML page"""
-    return render_template('risk_analysis.html')
 
 @app.route('/chatbot')
-def chatbot():
-    """Serve the chatbot interface"""
+def chatbot_page():
     return render_template('chatbot.html')
 
-@app.route('/api/test', methods=['GET', 'POST'])
-def test_endpoint():
-    """Simple test endpoint to verify API is working"""
-    return jsonify({
-        'success': True,
-        'message': 'Test endpoint working',
-        'method': request.method,
-        'data': request.get_json() if request.method == 'POST' else None
-    })
-
-@app.route('/api/chat', methods=['POST'])
-def chat_analyze():
-    """
-    Natural language chat endpoint for supplier and route risk analysis
-    Returns JSON matching the frontend's expected structure
-    """
-    try:
-        print("🚀 CHAT ENDPOINT REACHED!")
-        
-        data = request.get_json()
-        print(f"📥 Received data: {data}")
-        
-        if not data or 'message' not in data:
-            return jsonify({
-                'success': False,
-                'error': 'No message provided'
-            }), 400
-        
-        message = data['message'].strip()
-        print(f"💬 Processing message: {message}")
-
-        # 1) Extract supplier or route info
-        extracted = extract_supplier_info(message)
-        print(f"🔎 Extracted info: {extracted}")
-
-        if not extracted or not extracted.get('success'):
-            return jsonify({
-                'success': False,
-                'error': 'Could not extract supplier/route information from your message.',
-                'suggestions': [
-                    "Analyze XYZ Corp from China, good quality but delivery issues",
-                    "Ship from Chennai to Japan: what are the risks?",
-                    "Evaluate a Tier 1 supplier in Germany with stable finances"
-                ]
-            }), 200
-
-        # Determine analysis type and inputs
-        analysis_type = 'route' if extracted.get('analysis_type') == 'route_risk_analysis' else 'supplier'
-        supplier_data = extracted.get('data') or {}
-        route_metadata = extracted.get('route_metadata') if analysis_type == 'route' else None
-
-        # 2) Validate and predict
-        if not predictor:
-            return jsonify({'success': False, 'error': 'Prediction system not initialized'}), 500
-
-        validation = predictor.validate_input_data(supplier_data)
-        if not validation.get('valid', False):
-            return jsonify({
-                'success': False,
-                'error': 'Data validation failed',
-                'validation_errors': validation.get('errors', [])
-            }), 200
-
-        prediction_result = predictor.predict_from_dict(supplier_data)
-        print(f"🧠 Prediction: {prediction_result}")
-
-        # 3) Build response matching frontend expectations
-        def to_supplier_info(data_dict):
-            return {
-                'name': data_dict.get('supplier_name', 'Unknown Company'),
-                'id': data_dict.get('supplier_id', 'SUP_0000'),
-                'location': data_dict.get('country', 'Unknown'),
-                'tier': str(data_dict.get('supplier_tier', 'Tier_2')).replace('_', ' ')
-            }
-
-        def to_risk_assessment(pred, kind):
-            score = round(pred.get('risk_score', 0), 2)
-            category = pred.get('risk_category', 'Medium')
-            if kind == 'route':
-                description = get_route_risk_description(score)
-                key_factors = get_route_risk_factors(route_metadata or {}, pred)
-                confidence = calculate_route_confidence(route_metadata or {'distance_km': 0})
-            else:
-                description = get_risk_description(score)
-                key_factors = pred.get('key_risk_factors', [])
-                confidence = calculate_confidence(supplier_data)
-            return {
-                'score': score,
-                'category': category,
-                'level_description': description,
-                'key_factors': key_factors,
-                'confidence': confidence
-            }
-
-        def to_action_plan(kind):
-            if kind == 'route':
-                plan = generate_route_action_plan(route_metadata or {}, prediction_result)
-                raw_actions = plan.get('actions', [])
-                # Map to frontend schema with owner/estimated_effort
-                mapped = []
-                for a in raw_actions:
-                    mapped.append({
-                        'priority': a.get('priority', 'Medium'),
-                        'action': a.get('action', 'Action'),
-                        'owner': 'Logistics Team' if a.get('priority') == 'High' else 'Operations',
-                        'estimated_effort': a.get('timeline', 'During shipment')
-                    })
-                return mapped
-            else:
-                return generate_action_plan(supplier_data, prediction_result)
-
-        def to_timeline(kind):
-            if kind == 'route':
-                t = generate_route_timeline(prediction_result.get('risk_category', 'Medium'), route_metadata or {})
-                # Ensure values are strings for frontend rendering
-                return {k: (', '.join(v) if isinstance(v, list) else v) for k, v in t.items()}
-            else:
-                return generate_timeline(prediction_result.get('risk_category', 'Medium'), prediction_result.get('key_risk_factors', []))
-
-        def to_strategic_recommendations(kind):
-            if kind == 'route':
-                recs = generate_route_recommendations(route_metadata or {}, prediction_result)
-                return [f"{r.get('category', 'Recommendation')}: {r.get('recommendation', '')} - {r.get('details', '')} (Impact: {r.get('impact', 'Medium')})" for r in recs]
-            else:
-                return generate_strategic_recommendations(supplier_data, prediction_result)
-
-        def to_monitoring(kind):
-            if kind == 'route':
-                return {
-                    'frequency': 'Per-shipment monitoring with daily updates',
-                    'key_metrics': ['Transit time variance', 'Port congestion', 'Weather alerts', 'Customs clearance time'],
-                    'escalation_triggers': ['Delay > 48 hours', 'Port closure', 'Severe weather alerts']
-                }
-            else:
-                return {
-                    'frequency': get_monitoring_frequency(prediction_result.get('risk_category', 'Medium')),
-                    'key_metrics': get_key_metrics_to_monitor(prediction_result.get('key_risk_factors', [])),
-                    'escalation_triggers': get_escalation_triggers(prediction_result.get('risk_category', 'Medium'))
-                }
-
-        response_data = {
-            'success': True,
-            'supplier_info': to_supplier_info(supplier_data),
-            'risk_assessment': to_risk_assessment(prediction_result, analysis_type),
-            'action_plan': to_action_plan(analysis_type),
-            'timeline': to_timeline(analysis_type),
-            'strategic_recommendations': to_strategic_recommendations(analysis_type),
-            'next_steps': generate_next_steps(prediction_result.get('risk_category', 'Medium')),
-            'monitoring': to_monitoring(analysis_type)
-        }
-
-        # Optional: include route info but frontend ignores it safely
-        if analysis_type == 'route' and route_metadata:
-            response_data['route_info'] = {
-                'origin': route_metadata.get('origin'),
-                'destination': route_metadata.get('destination'),
-                'distance_km': route_metadata.get('distance_km'),
-                'primary_mode': route_metadata.get('primary_shipping_mode'),
-                'major_ports': route_metadata.get('major_ports', [])
-            }
-
-        print(f"✅ Sending response: {response_data}")
-        return jsonify(response_data)
-        
-    except Exception as e:
-        print(f"❌ Chat error: {str(e)}")
-        import traceback
-        print(f"❌ Traceback: {traceback.format_exc()}")
-        return jsonify({
-            'success': False,
-            'error': f'Server error: {str(e)}'
-        }), 500
-
-def extract_route_info(message):
-    """
-    Extract shipping route information for route-based risk analysis
-    Detects patterns like "from Chennai to Japan" or "shipping from X to Y"
-    """
-    message_lower = message.lower()
-    
-    # Route detection patterns
-    route_patterns = [
-        r'(?:from|ship from|shipping from|send from)\s+([a-zA-Z\s]+?)\s+(?:to|into)\s+([a-zA-Z\s]+)',
-        r'([a-zA-Z\s]+?)\s+(?:to|->|→)\s+([a-zA-Z\s]+?)(?:\s|$)',
-        r'route\s+([a-zA-Z\s]+?)\s+(?:to|->|→)\s+([a-zA-Z\s]+)',
-        r'(?:between|from)\s+([a-zA-Z\s]+?)\s+(?:and|to)\s+([a-zA-Z\s]+)',
-    ]
-    
-    origin = None
-    destination = None
-    
-    for pattern in route_patterns:
-        match = re.search(pattern, message_lower)
-        if match:
-            origin = match.group(1).strip()
-            destination = match.group(2).strip()
-            break
-    
-    if not origin or not destination:
-        return None
-    
-    # Normalize location names
-    origin = normalize_location(origin)
-    destination = normalize_location(destination)
-    
-    if origin and destination:
-        return generate_route_risk_data(origin, destination, message)
-    
-    return None
-
-def normalize_location(location):
-    """
-    Normalize location names to standard formats
-    """
-    location = location.strip().title()
-    
-    # Location mappings
-    location_mappings = {
-        'Chennai': 'Chennai, India',
-        'Mumbai': 'Mumbai, India', 
-        'Delhi': 'Delhi, India',
-        'Bangalore': 'Bangalore, India',
-        'Tokyo': 'Tokyo, Japan',
-        'Osaka': 'Osaka, Japan',
-        'Shanghai': 'Shanghai, China',
-        'Beijing': 'Beijing, China',
-        'Hong Kong': 'Hong Kong, China',
-        'Singapore': 'Singapore',
-        'Bangkok': 'Bangkok, Thailand',
-        'Ho Chi Minh': 'Ho Chi Minh City, Vietnam',
-        'Manila': 'Manila, Philippines',
-        'Seoul': 'Seoul, South Korea',
-        'Hamburg': 'Hamburg, Germany',
-        'Rotterdam': 'Rotterdam, Netherlands',
-        'Long Beach': 'Long Beach, USA',
-        'Los Angeles': 'Los Angeles, USA',
-        'New York': 'New York, USA',
-        'Japan': 'Tokyo, Japan',
-        'China': 'Shanghai, China',
-        'India': 'Mumbai, India',
-        'Germany': 'Hamburg, Germany',
-        'USA': 'Los Angeles, USA',
-        'Thailand': 'Bangkok, Thailand',
-        'Vietnam': 'Ho Chi Minh City, Vietnam'
-    }
-    
-    return location_mappings.get(location, location)
-
-def generate_route_risk_data(origin, destination, message):
-    """
-    Generate comprehensive route risk analysis data
-    """
-    route_data = calculate_route_risks(origin, destination)
-    
-    # Create supplier data format for compatibility with existing ML model
-    supplier_data = {
-        'supplier_id': generate_route_id(origin, destination),
-        'supplier_name': f'Route: {origin} → {destination}',
-        'country': get_destination_country(destination),
-        'supplier_tier': 'Tier_1',  # Routes are direct
-        'financial_health_score': route_data['economic_stability'],
-        'delivery_performance': route_data['transit_reliability'],
-        'quality_score': route_data['infrastructure_quality'],
-        'price_volatility': route_data['cost_volatility'],
-        'geopolitical_risk': route_data['geopolitical_risk'],
-        'weather_impact_score': route_data['weather_risk'],
-        'lead_time_days': route_data['transit_time'],
-        'inventory_turnover': route_data['frequency_score']
-    }
-    
-    # Add route-specific metadata
-    route_metadata = {
-        'is_route_analysis': True,
-        'origin': origin,
-        'destination': destination,
-        'distance_km': route_data['distance'],
-        'primary_shipping_mode': route_data['shipping_mode'],
-        'major_ports': route_data['major_ports'],
-        'alternative_routes': route_data['alternative_routes'],
-        'seasonal_factors': route_data['seasonal_factors'],
-        'documentation_requirements': route_data['documentation'],
-        'estimated_cost_range': route_data['cost_range']
-    }
-    
-    return {
-        'success': True,
-        'data': supplier_data,
-        'route_metadata': route_metadata,
-        'analysis_type': 'route_risk_analysis'
-    }
-
-def calculate_route_risks(origin, destination):
-    """
-    Calculate comprehensive route-based risk factors
-    """
-    # Route risk database - in production, this would be in a proper database
-    route_risk_db = get_route_risk_database()
-    
-    route_key = f"{origin}_{destination}"
-    
-    # Check if we have specific route data
-    if route_key in route_risk_db:
-        return route_risk_db[route_key]
-    
-    # Generate estimates based on regions and countries
-    origin_country = get_country_from_location(origin)
-    dest_country = get_country_from_location(destination)
-    
-    distance = estimate_distance(origin, destination)
-    
-    return {
-        'distance': distance,
-        'transit_time': max(7, distance / 500),  # Rough estimate
-        'transit_reliability': get_country_reliability(origin_country, dest_country),
-        'infrastructure_quality': get_infrastructure_score(origin_country, dest_country),
-        'economic_stability': get_economic_stability(origin_country, dest_country),
-        'geopolitical_risk': get_geopolitical_risk(origin_country, dest_country),
-        'weather_risk': get_weather_risk(origin, destination),
-        'cost_volatility': get_cost_volatility(origin_country, dest_country),
-        'frequency_score': get_trade_frequency(origin_country, dest_country),
-        'shipping_mode': 'Sea' if distance > 1000 else 'Air/Land',
-        'major_ports': get_major_ports(origin, destination),
-        'alternative_routes': get_alternative_routes(origin, destination),
-        'seasonal_factors': get_seasonal_factors(origin, destination),
-        'documentation': get_documentation_requirements(origin_country, dest_country),
-        'cost_range': estimate_shipping_cost(distance, origin_country, dest_country)
-    }
-
-def generate_route_id(origin, destination):
-    """Generate unique route identifier"""
-    import hashlib
-    route_string = f"{origin}_{destination}_{datetime.now().strftime('%Y%m%d')}"
-    return f"ROUTE_{hashlib.md5(route_string.encode()).hexdigest()[:6].upper()}"
-
-def get_destination_country(destination):
-    """Extract country from destination"""
-    if 'India' in destination:
-        return 'India'
-    elif 'Japan' in destination:
-        return 'Japan'
-    elif 'China' in destination:
-        return 'China'
-    elif 'Germany' in destination:
-        return 'Germany'
-    elif 'USA' in destination:
-        return 'USA'
-    elif 'Singapore' in destination:
-        return 'Singapore'
-    elif 'Thailand' in destination:
-        return 'Thailand'
-    elif 'Vietnam' in destination:
-        return 'Vietnam'
-    else:
-        return 'Unknown'
-
-def get_country_from_location(location):
-    """Extract country from location string"""
-    if 'India' in location:
-        return 'India'
-    elif 'Japan' in location:
-        return 'Japan'
-    elif 'China' in location:
-        return 'China'
-    elif 'Germany' in location:
-        return 'Germany'
-    elif 'USA' in location:
-        return 'USA'
-    elif 'Singapore' in location:
-        return 'Singapore'
-    elif 'Thailand' in location:
-        return 'Thailand'
-    elif 'Vietnam' in location:
-        return 'Vietnam'
-    else:
-        return location.split(',')[-1].strip() if ',' in location else 'Unknown'
+# Import prediction helper
+try:
+    from src.supply_chain_risk_prediction.pipelines.prediction_pipeline import CustomDataPredictor
+except Exception as e:
+    logger.error(f"Failed importing CustomDataPredictor: {e}")
+    CustomDataPredictor = None  # type: ignore
 
 def estimate_distance(origin, destination):
     """Estimate distance between locations (in km)"""
@@ -650,6 +276,26 @@ def get_route_risk_database():
         }
     }
 
+def extract_route_info(message):
+    """
+    Extract route information from a natural language message.
+    Returns a dictionary with route details if a route is detected, otherwise None.
+    """
+    # Example: "Analyze shipping risk from Chennai, India to Tokyo, Japan"
+    route_pattern = r'from\s+([A-Za-z\s,]+?)\s+to\s+([A-Za-z\s,]+)'
+    match = re.search(route_pattern, message, re.IGNORECASE)
+    if match:
+        origin = match.group(1).strip()
+        destination = match.group(2).strip()
+        # You can expand this logic to extract more details as needed
+        return {
+            'success': True,
+            'route_detected': True,
+            'origin': origin,
+            'destination': destination
+        }
+    return None
+
 def extract_supplier_info(message):
     """
     Extract supplier/route information from natural language description
@@ -821,6 +467,40 @@ def generate_enhanced_response(supplier_data, prediction_result, original_messag
     # Route-specific analysis
     if analysis_type == 'route_risk_analysis' and route_metadata:
         return generate_route_enhanced_response(supplier_data, prediction_result, route_metadata)
+
+    # Default: supplier analysis enhanced response
+    action_plan = generate_action_plan(supplier_data, prediction_result)
+    timeline = generate_timeline(risk_category, prediction_result.get('key_risk_factors', []))
+    strategic_recommendations = generate_strategic_recommendations(supplier_data, prediction_result)
+
+    return {
+        'success': True,
+        'message_type': 'risk_analysis',
+        'supplier_info': {
+            'name': supplier_data['supplier_name'],
+            'id': supplier_data['supplier_id'],
+            'location': supplier_data['country'],
+            'tier': supplier_data['supplier_tier'].replace('_', ' ')
+        },
+        'risk_assessment': {
+            'score': round(risk_score, 2),
+            'category': risk_category,
+            'level_description': get_risk_description(risk_score),
+            'key_factors': prediction_result.get('key_risk_factors', []),
+            'confidence': calculate_confidence(supplier_data)
+        },
+        'action_plan': action_plan,
+        'timeline': timeline,
+        'strategic_recommendations': strategic_recommendations,
+        'next_steps': generate_next_steps(risk_category),
+        'monitoring': {
+            'frequency': get_monitoring_frequency(risk_category),
+            'key_metrics': get_key_metrics_to_monitor(prediction_result.get('key_risk_factors', [])),
+            'escalation_triggers': get_escalation_triggers(risk_category)
+        },
+        'extracted_from_message': original_message[:100] + '...' if len(original_message) > 100 else original_message,
+        'analysis_timestamp': prediction_result.get('timestamp')
+    }
 
 def generate_route_enhanced_response(supplier_data, prediction_result, route_metadata):
     """
@@ -1043,40 +723,6 @@ def get_route_monitoring_points(route_metadata):
         "Customs Clearance - Documentation processing",
         "Final Delivery - Completion confirmation"
     ]
-    
-    # Standard supplier analysis
-    action_plan = generate_action_plan(supplier_data, prediction_result)
-    timeline = generate_timeline(risk_category, prediction_result.get('key_risk_factors', []))
-    strategic_recommendations = generate_strategic_recommendations(supplier_data, prediction_result)
-    
-    return {
-        'success': True,
-        'message_type': 'risk_analysis',
-        'supplier_info': {
-            'name': supplier_data['supplier_name'],
-            'id': supplier_data['supplier_id'],
-            'location': supplier_data['country'],
-            'tier': supplier_data['supplier_tier'].replace('_', ' ')
-        },
-        'risk_assessment': {
-            'score': round(risk_score, 2),
-            'category': risk_category,
-            'level_description': get_risk_description(risk_score),
-            'key_factors': prediction_result.get('key_risk_factors', []),
-            'confidence': calculate_confidence(supplier_data)
-        },
-        'action_plan': action_plan,
-        'timeline': timeline,
-        'strategic_recommendations': strategic_recommendations,
-        'next_steps': generate_next_steps(risk_category),
-        'monitoring': {
-            'frequency': get_monitoring_frequency(risk_category),
-            'key_metrics': get_key_metrics_to_monitor(prediction_result.get('key_risk_factors', [])),
-            'escalation_triggers': get_escalation_triggers(risk_category)
-        },
-        'extracted_from_message': original_message[:100] + '...' if len(original_message) > 100 else original_message,
-        'analysis_timestamp': prediction_result.get('timestamp')
-    }
 
 def generate_action_plan(supplier_data, prediction_result):
     """Generate specific action plan based on risk factors"""
@@ -1284,6 +930,62 @@ def get_escalation_triggers(risk_category):
             'Major financial events'
         ]
 
+@app.route('/api/chat', methods=['POST'])
+def chat_analyze():
+    """Unified chat analysis endpoint (supplier or route)."""
+    try:
+        data = request.get_json()
+        if not data or 'message' not in data:
+            return jsonify({'success': False, 'error': 'No message provided'}), 400
+
+        message = data['message'].strip()
+
+        # Prefer centralized service
+        extracted = None
+        if extract_supplier_or_route is not None:
+            try:
+                extracted = extract_supplier_or_route(message)
+            except Exception as e:
+                logger.error(f"Extraction service error: {e}")
+        if not extracted:
+            extracted = extract_supplier_info(message)
+
+        if not extracted or not extracted.get('success'):
+            return jsonify({'success': False, 'error': extracted.get('error', 'Failed to analyze message') if isinstance(extracted, dict) else 'Failed to analyze message'}), 400
+
+        supplier_data = extracted['data']
+        route_metadata = extracted.get('route_metadata')
+        analysis_type = extracted.get('analysis_type', 'supplier_analysis')
+
+        if CustomDataPredictor is None:
+            return jsonify({'success': False, 'error': 'Prediction system not available'}), 500
+
+        # Lazy-init predictor if missing
+        global predictor
+        if predictor is None:
+            predictor = CustomDataPredictor()
+
+        validation = predictor.validate_input_data(supplier_data)
+        if not validation['valid']:
+            return jsonify({'success': False, 'error': 'Data validation failed', 'validation_errors': validation['errors']}), 400
+
+        prediction_result = predictor.predict_from_dict(supplier_data)
+
+        enhanced = generate_enhanced_response(
+            supplier_data,
+            prediction_result,
+            message,
+            route_metadata=route_metadata,
+            analysis_type=analysis_type
+        )
+        if isinstance(enhanced, dict):
+            enhanced.setdefault('success', True)
+        return jsonify(enhanced)
+    except Exception as e:
+        logger.error(f"Chat endpoint error: {e}")
+        logger.error(traceback.format_exc())
+        return jsonify({'success': False, 'error': f'Server error: {str(e)}'}), 500
+
 @app.route('/api/health', methods=['GET'])
 def health_check():
     """Health check endpoint"""
@@ -1461,9 +1163,22 @@ def get_sample_data():
         'samples': sample_data
     })
 
+# Initialize predictor at module level so it's available in all routes
+def initialize_predictor():
+    """Initialize a global predictor instance using CustomDataPredictor."""
+    try:
+        if CustomDataPredictor is None:
+            logger.error("CustomDataPredictor is not available")
+            return None
+        return CustomDataPredictor()
+    except Exception as e:
+        logger.error(f"Error initializing predictor: {e}")
+        return None
+
+predictor = initialize_predictor()
+
 if __name__ == '__main__':
-    # Initialize the prediction system
-    if initialize_predictor():
+    if predictor:
         logger.info("Starting Supply Chain Risk Prediction API server...")
         logger.info("API will be available at http://localhost:5000")
         logger.info("Health check: http://localhost:5000/api/health")
