@@ -20,7 +20,7 @@
                     <h1>AI Risk Assistant</h1>
                     <p class="status" id="chatStatus">
                         <span class="status-indicator online"></span>
-                        Ready to analyze supplier risks
+                        Chat or describe your scenario — supplier or route
                     </p>
                 </div>
                 <div class="header-actions">
@@ -30,8 +30,9 @@
                     <button class="btn-icon" id="clearBtn" title="Clear Chat">
                         <i class="fas fa-trash"></i>
                     </button>
-                    <a href="{{ url_for('index') }}" class="btn-icon" title="Form Mode">
+                    <a href="{{ url_for('index') }}" class="btn-switch-mode" title="Form Mode">
                         <i class="fas fa-list"></i>
+                        <span>Form Mode</span>
                     </a>
                 </div>
             </div>

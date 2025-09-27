@@ -177,6 +177,24 @@ body {
     transform: translateY(-1px);
 }
 
+.btn-switch-mode {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spacing-2);
+    padding: 8px 14px;
+    border-radius: 9999px;
+    background: rgba(255, 255, 255, 0.2);
+    color: #fff;
+    text-decoration: none;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    transition: all var(--transition-normal);
+}
+
+.btn-switch-mode:hover {
+    background: rgba(255, 255, 255, 0.3);
+    transform: translateY(-1px);
+}
+
 /* Chat Messages */
 .chat-messages {
     flex: 1;
