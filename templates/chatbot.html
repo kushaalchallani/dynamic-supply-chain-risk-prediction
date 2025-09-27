@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Risk Assistant - Supply Chain Chatbot</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/chatbot.css') }}">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+</head>
+<body>
+    <div class="chat-container">
+        <!-- Header -->
+        <div class="chat-header">
+            <div class="header-content">
+                <div class="ai-avatar">
+                    <i class="fas fa-robot"></i>
+                </div>
+                <div class="header-text">
+                    <h1>AI Risk Assistant</h1>
+                    <p class="status" id="chatStatus">
+                        <span class="status-indicator online"></span>
+                        Ready to analyze supplier risks
+                    </p>
+                </div>
+                <div class="header-actions">
+                    <button class="btn-icon" id="voiceBtn" title="Voice Input">
+                        <i class="fas fa-microphone"></i>
+                    </button>
+                    <button class="btn-icon" id="clearBtn" title="Clear Chat">
+                        <i class="fas fa-trash"></i>
+                    </button>
+                    <a href="{{ url_for('index') }}" class="btn-icon" title="Form Mode">
+                        <i class="fas fa-list"></i>
+                    </a>
+                </div>
+            </div>
+        </div>
+
+        <!-- Chat Messages -->
+        <div class="chat-messages" id="chatMessages">
+            <!-- Typing Indicator -->
+            <div class="typing-indicator" id="typingIndicator" style="display: none;">
+                <div class="message assistant">
+                    <div class="message-avatar">
+                        <i class="fas fa-robot"></i>
+                    </div>
+                    <div class="message-content">
+                        <div class="typing-dots">
+                            <span></span>
+                            <span></span>
+                            <span></span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- Voice Recording Indicator -->
+            <div class="voice-recording" id="voiceRecording" style="display: none;">
+                <div class="recording-content">
+                    <i class="fas fa-microphone recording-icon"></i>
+                    <p>Listening... Speak now</p>
+                    <button class="stop-recording" id="stopRecording">
+                        <i class="fas fa-stop"></i> Stop
+                    </button>
+                </div>
+            </div>
+            
+            <div class="message assistant welcome-message">
+                <div class="message-avatar">
+                    <i class="fas fa-robot"></i>
+                </div>
+                <div class="message-content">
+                    <div class="message-text">
+                        <h3>👋 Hi! I'm your AI Supply Chain Risk Assistant</h3>
+                        <p>I can analyze both <strong>supplier risks</strong> and <strong>shipping route risks</strong> using natural language. Just describe your scenario and I'll provide:</p>
+                        <ul>
+                            <li>📊 <strong>Risk Score</strong> (0-100 scale)</li>
+                            <li>🎯 <strong>Risk Category</strong> (Low/Medium/High)</li>
+                            <li>📋 <strong>Detailed Action Plan</strong></li>
+                            <li>⏰ <strong>Implementation Timeline</strong></li>
+                            <li>💡 <strong>Strategic Recommendations</strong></li>
+                            <li>🚢 <strong>Route Analysis</strong> (Shipping costs, seasonal factors)</li>
+                        </ul>
+                        
+                        <div class="example-prompts">
+                            <p><strong>Try supplier analysis:</strong></p>
+                            <div class="prompt-examples">
+                                <button class="example-btn">Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs</button>
+                                <button class="example-btn">Evaluate ManufacturingPlus in India, financial issues but quality products</button>
+                            </div>
+                            
+                            <p><strong>Try route analysis:</strong></p>
+                            <div class="prompt-examples">
+                                <button class="example-btn">Shipping from Chennai to Japan, electronics components</button>
+                                <button class="example-btn">Route Mumbai to Singapore, monsoon season concerns</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Typing Indicator -->
+        <div class="typing-indicator" id="typingIndicator" style="display: none;">
+            <div class="message assistant">
+                <div class="message-avatar">
+                    <i class="fas fa-robot"></i>
+                </div>
+                <div class="message-content">
+                    <div class="typing-dots">
+                        <span></span>
+                        <span></span>
+                        <span></span>
+                    </div>
+                    <p class="typing-text">AI is analyzing supplier data...</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- Input Area -->
+        <div class="chat-input">
+            <div class="input-container">
+                <div class="voice-recording" id="voiceRecording" style="display: none;">
+                    <div class="recording-indicator">
+                        <div class="pulse-ring"></div>
+                        <i class="fas fa-microphone"></i>
+                    </div>
+                    <p>Listening... Speak now</p>
+                    <button class="stop-recording" id="stopRecording">
+                        <i class="fas fa-stop"></i> Stop
+                    </button>
+                </div>
+
+                <form class="message-form" id="messageForm">
+                    <div class="input-wrapper">
+                        <textarea 
+                            id="messageInput" 
+                            placeholder="Describe your supplier... (e.g., 'Analyze XYZ Corp from China, good quality but delivery issues')"
+                            rows="1"
+                            maxlength="1000"
+                        ></textarea>
+                        <div class="input-actions">
+                            <button type="button" class="voice-btn" id="voiceToggle" title="Voice Input">
+                                <i class="fas fa-microphone"></i>
+                            </button>
+                            <button type="submit" class="send-btn" id="sendBtn" disabled>
+                                <i class="fas fa-paper-plane"></i>
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="input-footer">
+                        <div class="char-counter">
+                            <span id="charCount">0</span>/1000
+                        </div>
+                        <div class="quick-actions">
+                            <button type="button" class="quick-btn" data-action="sample">
+                                <i class="fas fa-lightbulb"></i> Examples
+                            </button>
+                            <button type="button" class="quick-btn" data-action="help">
+                                <i class="fas fa-question-circle"></i> Help
+                            </button>
+                        </div>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <!-- Suggestions Panel -->
+        <div class="suggestions-panel" id="suggestionsPanel" style="display: none;">
+            <div class="suggestions-header">
+                <h4><i class="fas fa-lightbulb"></i> Example Descriptions</h4>
+                <button class="close-suggestions" id="closeSuggestions">
+                    <i class="fas fa-times"></i>
+                </button>
+            </div>
+            <div class="suggestions-content">
+                <div class="suggestion-category">
+                    <h5>🚢 Route Risk Analysis:</h5>
+                    <button class="suggestion-item">Shipping from Chennai to Japan, electronics components</button>
+                    <button class="suggestion-item">Route Mumbai to Singapore, monsoon season concerns</button>
+                    <button class="suggestion-item">From Shanghai to Los Angeles, high-value goods</button>
+                </div>
+                
+                <div class="suggestion-category">
+                    <h5>⚠️ High Risk Examples:</h5>
+                    <button class="suggestion-item">Analyze CheapParts Inc from unstable region, poor finances, late deliveries, quality issues</button>
+                    <button class="suggestion-item">Evaluate RiskySupplier Ltd, bankruptcy rumors, 40% late shipments, increasing prices</button>
+                </div>
+                
+                <div class="suggestion-category">
+                    <h5>📊 Medium Risk Examples:</h5>
+                    <button class="suggestion-item">Check GlobalManufacturing Co from China, decent quality but geopolitical concerns</button>
+                    <button class="suggestion-item">Analyze TechComponents Inc, good products but weather-dependent location</button>
+                </div>
+
+                <div class="suggestion-category">
+                    <h5>✅ Low Risk Examples:</h5>
+                    <button class="suggestion-item">Evaluate PremiumParts GmbH from Germany, excellent quality, reliable delivery, stable prices</button>
+                    <button class="suggestion-item">Check SwissComponents SA, top-tier supplier, perfect track record, premium but worth it</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Help Modal -->
+        <div class="help-modal" id="helpModal" style="display: none;">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h3><i class="fas fa-question-circle"></i> How to Use AI Risk Assistant</h3>
+                    <button class="close-modal" id="closeHelp">
+                        <i class="fas fa-times"></i>
+                    </button>
+                </div>
+                <div class="modal-body">
+                    <div class="help-section">
+                        <h4><i class="fas fa-comment"></i> Natural Language Input</h4>
+                        <p>Describe your supplier in plain English. Include details like:</p>
+                        <ul>
+                            <li><strong>Company name and location</strong></li>
+                            <li><strong>Supplier tier</strong> (Tier 1, 2, or 3)</li>
+                            <li><strong>Performance aspects:</strong> quality, delivery, pricing</li>
+                            <li><strong>Financial health:</strong> stable, struggling, excellent</li>
+                            <li><strong>Risk factors:</strong> location issues, weather impact</li>
+                        </ul>
+                    </div>
+
+                    <div class="help-section">
+                        <h4><i class="fas fa-microphone"></i> Voice Input</h4>
+                        <p>Click the microphone button to speak your supplier description. The AI will convert speech to text and analyze it.</p>
+                    </div>
+
+                    <div class="help-section">
+                        <h4><i class="fas fa-chart-line"></i> AI Analysis</h4>
+                        <p>The AI will extract key metrics from your description and provide:</p>
+                        <ul>
+                            <li><strong>Risk Score:</strong> 0-100 numerical assessment</li>
+                            <li><strong>Risk Category:</strong> Low (0-30), Medium (31-70), High (71-100)</li>
+                            <li><strong>Action Plan:</strong> Specific steps to mitigate risks</li>
+                            <li><strong>Timeline:</strong> When to implement actions</li>
+                            <li><strong>Recommendations:</strong> Strategic advice</li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="{{ url_for('static', filename='js/chatbot.js') }}"></script>
+</body>
+</html>
