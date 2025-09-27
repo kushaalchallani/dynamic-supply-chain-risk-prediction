@@ -16,6 +16,14 @@ class RiskPredictor:
         self.model = None
         self.preprocessor = None
         self.label_encoders = {}
+        self.calibrator = None
+        self.classifier = None
+        self.classifier_thresholds = None  # (p33, p66) currently informational
+        # Flag: optionally use classifier for category predictions
+        use_cls_env = os.getenv('USE_CLASSIFIER_INFERENCE', '0').strip().lower()
+        self.use_classifier_for_categories = use_cls_env in {'1', 'true', 'yes', 'on'}
+        # Default thresholds for Low/Medium/High categories; can be overridden by thresholds.json
+        self.thresholds = {'t1': 33.0, 't2': 66.0}
         self.feature_names = [
             'financial_health_score', 'delivery_performance', 'quality_score',
             'price_volatility', 'geopolitical_risk', 'weather_impact_score',
@@ -43,6 +51,48 @@ class RiskPredictor:
                     self.label_encoders[feature] = load_bin(encoder_path)
             
             logger.info("Model and preprocessor loaded successfully")
+            # Try loading optimized thresholds near the model
+            try:
+                model_dir = os.path.dirname(self.config.model_path)
+                thresholds_path = os.path.join(model_dir, 'thresholds.json')
+                if os.path.exists(thresholds_path):
+                    with open(thresholds_path, 'r') as f:
+                        data = json.load(f)
+                        t1 = float(data.get('t1', self.thresholds['t1']))
+                        t2 = float(data.get('t2', self.thresholds['t2']))
+                        # Ensure t1 < t2 and within 0..100
+                        t1 = max(0.0, min(100.0, t1))
+                        t2 = max(0.0, min(100.0, t2))
+                        if t1 < t2:
+                            self.thresholds = {'t1': t1, 't2': t2}
+                            logger.info(f"Loaded optimized thresholds: t1={t1:.2f}, t2={t2:.2f}")
+                # Optional: load calibrator if present
+                calib_path = os.path.join(model_dir, 'calibrator.pkl')
+                if os.path.exists(calib_path):
+                    try:
+                        self.calibrator = load_bin(calib_path)
+                        logger.info("Loaded isotonic calibrator for prediction calibration")
+                    except Exception as ce:
+                        logger.warning(f"Failed to load calibrator.pkl: {ce}")
+                # Optional: load trained classifier for category predictions
+                clf_path = os.path.join(model_dir, 'trained_classifier.pkl')
+                if os.path.exists(clf_path):
+                    try:
+                        self.classifier = load_bin(clf_path)
+                        logger.info("Loaded trained_classifier.pkl for category inference")
+                    except Exception as ce:
+                        logger.warning(f"Failed to load trained_classifier.pkl: {ce}")
+                clf_thr_path = os.path.join(model_dir, 'classifier_thresholds.json')
+                if os.path.exists(clf_thr_path):
+                    try:
+                        with open(clf_thr_path, 'r') as f:
+                            thr = json.load(f)
+                            self.classifier_thresholds = (float(thr.get('p33', 0.0)), float(thr.get('p66', 100.0)))
+                            logger.info(f"Loaded classifier thresholds p33={self.classifier_thresholds[0]:.2f}, p66={self.classifier_thresholds[1]:.2f}")
+                    except Exception as ce:
+                        logger.warning(f"Failed to load classifier_thresholds.json: {ce}")
+            except Exception as e:
+                logger.warning(f"Failed to load thresholds.json: {e}")
             
         except Exception as e:
             logger.error(f"Error loading model and preprocessor: {str(e)}")
@@ -128,6 +178,12 @@ class RiskPredictor:
             
             # Make prediction
             risk_scores = self.model.predict(X_processed)
+            # Apply optional calibration
+            if self.calibrator is not None:
+                try:
+                    risk_scores = self.calibrator.predict(risk_scores)
+                except Exception as ce:
+                    logger.warning(f"Calibration predict failed, using raw scores: {ce}")
             
             # Ensure scores are within valid range
             risk_scores = np.clip(risk_scores, 0, 100)
@@ -143,11 +199,14 @@ class RiskPredictor:
     def predict_risk_category(self, risk_scores):
         """Convert risk scores to categories"""
         try:
+            if self.use_classifier_for_categories and self.classifier is not None:
+                logger.warning("predict_risk_category called with scores while classifier inference is enabled; falling back to threshold mapping.")
+            t1, t2 = self.thresholds['t1'], self.thresholds['t2']
             categories = []
             for score in risk_scores:
-                if score <= 33:
+                if score <= t1:
                     categories.append("Low")
-                elif score <= 66:
+                elif score <= t2:
                     categories.append("Medium")
                 else:
                     categories.append("High")
@@ -163,7 +222,7 @@ class RiskPredictor:
         try:
             insights = {
                 'risk_score': float(risk_score),
-                'risk_category': self.predict_risk_category([risk_score])[0],
+                'risk_category': None,
                 'key_risk_factors': [],
                 'recommendations': []
             }
@@ -174,6 +233,18 @@ class RiskPredictor:
             else:
                 data_dict = input_data
             
+            # Derive category using classifier if enabled, else thresholds over score
+            if self.use_classifier_for_categories and self.classifier is not None:
+                try:
+                    X_proc = self.preprocess_input(data_dict)
+                    cls_idx = int(self.classifier.predict(X_proc)[0])
+                    insights['risk_category'] = ["Low", "Medium", "High"][max(0, min(2, cls_idx))]
+                except Exception as ce:
+                    logger.warning(f"Classifier category prediction failed; using thresholds: {ce}")
+                    insights['risk_category'] = self.predict_risk_category([risk_score])[0]
+            else:
+                insights['risk_category'] = self.predict_risk_category([risk_score])[0]
+
             # Analyze key risk factors
             if data_dict.get('financial_health_score', 75) < 50:
                 insights['key_risk_factors'].append("Poor financial health")
@@ -230,7 +301,17 @@ class RiskPredictor:
             
             # Make predictions
             risk_scores = self.predict_risk_score(input_df)
-            risk_categories = self.predict_risk_category(risk_scores)
+            if self.use_classifier_for_categories and self.classifier is not None:
+                try:
+                    X_proc = self.preprocess_input(input_df)
+                    cls_idx = self.classifier.predict(X_proc)
+                    mapping = np.array(["Low", "Medium", "High"])
+                    risk_categories = mapping[np.clip(cls_idx.astype(int), 0, 2)]
+                except Exception as ce:
+                    logger.warning(f"Classifier batch category prediction failed; using thresholds: {ce}")
+                    risk_categories = self.predict_risk_category(risk_scores)
+            else:
+                risk_categories = self.predict_risk_category(risk_scores)
             
             # Add predictions to dataframe
             result_df = input_df.copy()

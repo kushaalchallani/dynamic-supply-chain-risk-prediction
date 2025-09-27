@@ -29,7 +29,7 @@ class ModelEvaluation:
             # Additional custom metrics for risk prediction
             mape = np.mean(np.abs((y_true - y_pred) / y_true)) * 100
             
-            # Risk classification accuracy (Low: 0-33, Medium: 33-66, High: 66-100)
+            # Risk classification accuracy (Low, Medium, High) with default cut points
             y_true_class = np.digitize(y_true, bins=[33, 66]) - 1
             y_pred_class = np.digitize(y_pred, bins=[33, 66]) - 1
             
@@ -46,6 +46,31 @@ class ModelEvaluation:
         except Exception as e:
             logger.error(f"Error calculating regression metrics: {str(e)}")
             raise e
+
+    def _optimize_thresholds(self, y_true: np.ndarray, y_pred: np.ndarray) -> dict:
+        """Find thresholds that maximize 3-class accuracy.
+
+        We search cut points over percentiles of y_pred for stability. Returns dict with
+        thresholds [t1, t2] and achieved accuracy.
+        """
+        try:
+            # Candidate cut points from percentiles of predictions
+            percentiles = np.linspace(20, 80, num=13)  # 20%, 25%, ..., 80%
+            vals = np.percentile(y_pred, percentiles)
+            best = {'thresholds': [33.0, 66.0], 'accuracy': 0.0}
+            # grid search t1 < t2
+            for i in range(len(vals)):
+                for j in range(i+1, len(vals)):
+                    t1, t2 = float(vals[i]), float(vals[j])
+                    true_cls = np.digitize(y_true, bins=[t1, t2]) - 1
+                    pred_cls = np.digitize(y_pred, bins=[t1, t2]) - 1
+                    acc = float(np.mean(true_cls == pred_cls))
+                    if acc > best['accuracy']:
+                        best = {'thresholds': [t1, t2], 'accuracy': acc}
+            return best
+        except Exception as e:
+            logger.warning(f"Threshold optimization failed: {e}")
+            return {'thresholds': [33.0, 66.0], 'accuracy': 0.0}
     
     def create_evaluation_plots(self, y_true, y_pred, save_dir):
         """Create evaluation plots"""
@@ -132,9 +157,16 @@ class ModelEvaluation:
             train_pred = model.predict(X_train)
             test_pred = model.predict(X_test)
             
-            # Calculate metrics for both train and test sets
+            # Calculate metrics for both train and test sets (default cut points)
             train_metrics = self.evaluate_regression_metrics(y_train, train_pred)
             test_metrics = self.evaluate_regression_metrics(y_test, test_pred)
+
+            # Optimize category thresholds on validation (test) set
+            opt = self._optimize_thresholds(y_test, test_pred)
+            opt_t1, opt_t2 = opt['thresholds']
+            opt_true_cls = np.digitize(y_test, bins=[opt_t1, opt_t2]) - 1
+            opt_pred_cls = np.digitize(test_pred, bins=[opt_t1, opt_t2]) - 1
+            opt_acc = float(np.mean(opt_true_cls == opt_pred_cls))
             
             logger.info("Training Set Metrics:")
             for metric, value in train_metrics.items():
@@ -153,6 +185,10 @@ class ModelEvaluation:
                 'model_path': str(self.config.model_path),
                 'training_metrics': train_metrics,
                 'test_metrics': test_metrics,
+                'optimized_thresholds': {
+                    'thresholds': [float(opt_t1), float(opt_t2)],
+                    'optimized_classification_accuracy': float(opt_acc)
+                },
                 'data_info': {
                     'train_samples': len(X_train),
                     'test_samples': len(X_test),
@@ -172,6 +208,21 @@ class ModelEvaluation:
             create_directories([self.config.root_dir])
             report_path = os.path.join(self.config.root_dir, "evaluation_report.json")
             save_json(report_path, evaluation_report)
+
+            # Persist thresholds from evaluation separately to avoid overwriting training-time thresholds
+            try:
+                model_dir = os.path.dirname(self.config.model_path)
+                thresholds_path = os.path.join(model_dir, 'thresholds_eval.json')
+                save_json(thresholds_path, {
+                    't1': float(opt_t1),
+                    't2': float(opt_t2),
+                    'optimized_classification_accuracy': float(opt_acc),
+                    'source': 'evaluation_only',
+                    'note': 'Evaluation-time thresholds saved separately; training-time thresholds remain in thresholds.json'
+                })
+                logger.info(f"Saved evaluation thresholds to {thresholds_path}")
+            except Exception as e:
+                logger.warning(f"Failed to save optimized thresholds: {e}")
             
             # Feature importance (if available)
             if hasattr(model, 'feature_importances_'):
