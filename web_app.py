@@ -8,7 +8,7 @@ import sys
 import os
 from pathlib import Path
 from datetime import datetime
-from flask import Flask, request, jsonify, render_template
+from flask import Flask, request, jsonify, render_template, send_file
 from flask_cors import CORS
 import json
 import traceback
@@ -36,6 +36,20 @@ except Exception:
 # Add the src directory to the path
 project_root = Path(__file__).parent
 sys.path.append(str(project_root / "src"))
+sys.path.append(str(project_root))
+
+# Optional: load .env if present
+try:
+    from dotenv import load_dotenv  # type: ignore
+    load_dotenv(dotenv_path=project_root / ".env")
+except Exception:
+    pass
+
+# Optional realtime signals
+try:
+    from data.realtime_signals import compute_realtime_features
+except Exception:
+    compute_realtime_features = None
 
 # Basic pages
 @app.route('/', endpoint='index')
@@ -456,7 +470,15 @@ def generate_supplier_id():
     """Generate a unique supplier ID"""
     return f"SUP_{random.randint(1000, 9999)}"
 
-def generate_enhanced_response(supplier_data, prediction_result, original_message, route_metadata=None, analysis_type='supplier_analysis'):
+def generate_enhanced_response(
+    supplier_data,
+    prediction_result,
+    original_message,
+    route_metadata=None,
+    analysis_type='supplier_analysis',
+    extracted_info=None,
+    turn_index: int = 0,
+):
     """
     Generate enhanced response with action plan, timeline, and detailed recommendations
     Handles both supplier analysis and route analysis
@@ -466,16 +488,37 @@ def generate_enhanced_response(supplier_data, prediction_result, original_messag
     
     # Route-specific analysis
     if analysis_type == 'route_risk_analysis' and route_metadata:
-        return generate_route_enhanced_response(supplier_data, prediction_result, route_metadata)
+        return generate_route_enhanced_response(
+            supplier_data,
+            prediction_result,
+            route_metadata,
+            extracted_info=extracted_info,
+            turn_index=turn_index,
+        )
 
     # Default: supplier analysis enhanced response
     action_plan = generate_action_plan(supplier_data, prediction_result)
     timeline = generate_timeline(risk_category, prediction_result.get('key_risk_factors', []))
     strategic_recommendations = generate_strategic_recommendations(supplier_data, prediction_result)
 
+    conversational_summary = build_conversational_summary(
+        supplier_data,
+        prediction_result,
+        original_message,
+        extracted_info=extracted_info,
+        turn_index=turn_index,
+    )
+
+    follow_ups = suggest_follow_up_questions(
+        supplier_data,
+        prediction_result,
+        analysis_type='supplier'
+    )
+
     return {
         'success': True,
         'message_type': 'risk_analysis',
+        'conversational_summary': conversational_summary,
         'supplier_info': {
             'name': supplier_data['supplier_name'],
             'id': supplier_data['supplier_id'],
@@ -492,6 +535,7 @@ def generate_enhanced_response(supplier_data, prediction_result, original_messag
         'action_plan': action_plan,
         'timeline': timeline,
         'strategic_recommendations': strategic_recommendations,
+        'follow_up_questions': follow_ups,
         'next_steps': generate_next_steps(risk_category),
         'monitoring': {
             'frequency': get_monitoring_frequency(risk_category),
@@ -502,7 +546,7 @@ def generate_enhanced_response(supplier_data, prediction_result, original_messag
         'analysis_timestamp': prediction_result.get('timestamp')
     }
 
-def generate_route_enhanced_response(supplier_data, prediction_result, route_metadata):
+def generate_route_enhanced_response(supplier_data, prediction_result, route_metadata, extracted_info=None, turn_index: int = 0):
     """
     Generate enhanced response specifically for route risk analysis
     """
@@ -517,10 +561,25 @@ def generate_route_enhanced_response(supplier_data, prediction_result, route_met
     
     # Route-specific recommendations
     strategic_recommendations = generate_route_recommendations(route_metadata, prediction_result)
+
+    conversational_summary = build_route_conversational_summary(
+        route_metadata,
+        prediction_result,
+        supplier_data,
+        turn_index=turn_index,
+    )
+
+    follow_ups = suggest_follow_up_questions(
+        supplier_data,
+        prediction_result,
+        analysis_type='route',
+        route_metadata=route_metadata,
+    )
     
     return {
         'success': True,
         'message_type': 'route_risk_analysis',
+        'conversational_summary': conversational_summary,
         'route_info': {
             'origin': route_metadata['origin'],
             'destination': route_metadata['destination'],
@@ -545,12 +604,94 @@ def generate_route_enhanced_response(supplier_data, prediction_result, route_met
         'action_plan': action_plan,
         'timeline': timeline,
         'strategic_recommendations': strategic_recommendations,
+        'follow_up_questions': follow_ups,
         'route_specific_insights': {
             'optimal_shipping_window': get_optimal_shipping_window(route_metadata),
             'risk_mitigation_strategies': get_route_risk_mitigation(route_metadata),
             'monitoring_checkpoints': get_route_monitoring_points(route_metadata)
         }
     }
+
+def build_conversational_summary(supplier_data, prediction_result, original_message, extracted_info=None, turn_index: int = 0) -> str:
+    """Create a friendly, human-like summary paragraph for supplier analysis."""
+    name = supplier_data.get('supplier_name', 'this supplier')
+    location = supplier_data.get('country', '').strip()
+    tier = supplier_data.get('supplier_tier', '').replace('_', ' ')
+    score = round(prediction_result.get('risk_score', 0), 1)
+    category = prediction_result.get('risk_category', 'Medium')
+    key_factors = prediction_result.get('key_risk_factors', [])
+
+    greeting = "Thanks for the follow-up —" if turn_index > 0 else "Happy to help —"
+    sentiment = None
+    if isinstance(extracted_info, dict):
+        sentiment = extracted_info.get('sentiment')
+
+    sentiment_clause = {
+        'positive': " Overall the note sounds encouraging,",
+        'negative': " I can see some concerns in your note,",
+        'neutral': "",
+        None: "",
+    }.get(sentiment, "")
+
+    parts = [
+        f"{greeting}{sentiment_clause} here’s a quick read on {name}{' in ' + location if location else ''} ({tier}).",
+        f"It looks like a {category.lower()}-risk profile right now (score {score}/100).",
+    ]
+    if key_factors:
+        top = ', '.join(key_factors[:3])
+        parts.append(f"Main drivers: {top}.")
+    if category == 'High':
+        parts.append("If this supplier is critical, let’s line up a short-term contingency while we work on improvements.")
+    elif category == 'Medium':
+        parts.append("We should keep a closer eye and tighten the monitoring cadence for the next few weeks.")
+    else:
+        parts.append("Good news — things look stable. We can maintain the current cadence and capture best practices.")
+
+    return ' '.join([p for p in parts if p])
+
+def build_route_conversational_summary(route_metadata, prediction_result, supplier_data, turn_index: int = 0) -> str:
+    """Create a friendly, human-like summary for route analysis."""
+    origin = route_metadata.get('origin', 'Origin')
+    destination = route_metadata.get('destination', 'Destination')
+    score = round(prediction_result.get('risk_score', 0), 1)
+    category = prediction_result.get('risk_category', 'Medium')
+    lead_time_days = int(supplier_data.get('lead_time_days', 0) or 0)
+    greeting = "Thanks for the follow-up —" if turn_index > 0 else "Let’s look at this route —"
+
+    parts = [
+        f"{greeting} {origin} → {destination} looks {category.lower()} risk (score {score}/100).",
+    ]
+    if lead_time_days:
+        parts.append(f"Estimated transit time is about {lead_time_days} days; we can fine-tune once dates are locked.")
+    if category == 'High':
+        parts.append("We’ll want insurance locked in and a backup route on standby.")
+    elif category == 'Medium':
+        parts.append("Let’s time this around the safer weather window and verify documents early.")
+    else:
+        parts.append("All clear — standard tracking should be sufficient here.")
+
+    return ' '.join(parts)
+
+def suggest_follow_up_questions(supplier_data, prediction_result, analysis_type='supplier', route_metadata=None):
+    """Suggest a few conversational follow-ups to keep the dialogue moving."""
+    questions = []
+    category = prediction_result.get('risk_category', 'Medium')
+
+    if analysis_type == 'supplier':
+        name = supplier_data.get('supplier_name', 'this supplier')
+        questions.append(f"Do you want me to draft a 2-week action plan for {name}?")
+        if category != 'Low':
+            questions.append("Should I set a weekly monitoring cadence with key metrics?")
+        questions.append("Any constraints on budget, timeline, or regions I should factor in?")
+    else:
+        if route_metadata:
+            origin = route_metadata.get('origin', 'Origin')
+            destination = route_metadata.get('destination', 'Destination')
+            questions.append(f"Do you want alternative routes between {origin} and {destination}?")
+        questions.append("Do you have target ship dates so I can check seasonal risks?")
+        questions.append("Should I include customs/documentation checklists for your team?")
+
+    return questions[:3]
 
 def generate_route_action_plan(route_metadata, prediction_result):
     """Generate route-specific action plan"""
@@ -939,6 +1080,11 @@ def chat_analyze():
             return jsonify({'success': False, 'error': 'No message provided'}), 400
 
         message = data['message'].strip()
+        history = data.get('history') or []
+        try:
+            turn_index = len([h for h in history if isinstance(h, dict) and h.get('type') in ('user', 'assistant')])
+        except Exception:
+            turn_index = 0
 
         # Prefer centralized service
         extracted = None
@@ -969,14 +1115,41 @@ def chat_analyze():
         if not validation['valid']:
             return jsonify({'success': False, 'error': 'Data validation failed', 'validation_errors': validation['errors']}), 400
 
-        prediction_result = predictor.predict_from_dict(supplier_data)
+        # Optionally enrich with realtime signals
+        try:
+            enable_rt = os.getenv('REALTIME_ENABLE', '0') == '1'
+        except Exception:
+            enable_rt = False
+
+        enriched_supplier_data = dict(supplier_data)
+        if enable_rt and compute_realtime_features is not None:
+            try:
+                origin = None
+                destination = None
+                if analysis_type == 'route_risk_analysis' and route_metadata:
+                    origin = route_metadata.get('origin')
+                    destination = route_metadata.get('destination')
+                rt_adj = compute_realtime_features(supplier_data.get('country', ''), origin, destination)
+                # Apply small additive adjustments to numeric features
+                for k in ('geopolitical_risk', 'weather_impact_score', 'price_volatility', 'lead_time_days'):
+                    if k in enriched_supplier_data and k in rt_adj:
+                        try:
+                            enriched_supplier_data[k] = float(enriched_supplier_data[k]) + float(rt_adj[k])
+                        except Exception:
+                            pass
+            except Exception as e:
+                logger.warning(f"Realtime signals failed, continuing without: {e}")
+
+        prediction_result = predictor.predict_from_dict(enriched_supplier_data)
 
         enhanced = generate_enhanced_response(
-            supplier_data,
+            enriched_supplier_data,
             prediction_result,
             message,
             route_metadata=route_metadata,
-            analysis_type=analysis_type
+            analysis_type=analysis_type,
+            extracted_info=extracted.get('extracted_info') if isinstance(extracted, dict) else None,
+            turn_index=turn_index,
         )
         if isinstance(enhanced, dict):
             enhanced.setdefault('success', True)
@@ -1163,6 +1336,18 @@ def get_sample_data():
         'samples': sample_data
     })
 
+@app.route('/api/datasets/real', methods=['GET'])
+def download_real_dataset():
+    """Download the pre-generated realistic supply chain dataset CSV."""
+    try:
+        dataset_path = project_root / 'data' / 'real_supply_chain_data.csv'
+        if not dataset_path.exists():
+            return jsonify({'success': False, 'error': f"Dataset not found at {dataset_path}"}), 404
+        return send_file(str(dataset_path), as_attachment=True, download_name='real_supply_chain_data.csv')
+    except Exception as e:
+        logger.error(f"Dataset download error: {e}")
+        return jsonify({'success': False, 'error': f"Failed to serve dataset: {str(e)}"}), 500
+
 # Initialize predictor at module level so it's available in all routes
 def initialize_predictor():
     """Initialize a global predictor instance using CustomDataPredictor."""
@@ -1180,9 +1365,8 @@ predictor = initialize_predictor()
 if __name__ == '__main__':
     if predictor:
         logger.info("Starting Supply Chain Risk Prediction API server...")
-        logger.info("API will be available at http://localhost:5000")
-        logger.info("Health check: http://localhost:5000/api/health")
-        app.run(debug=True, host='0.0.0.0', port=5000)
     else:
-        logger.error("Failed to initialize prediction system. Exiting.")
-        sys.exit(1)
+        logger.warning("Prediction system not initialized. Starting server with limited endpoints (e.g., dataset download, health).")
+    logger.info("API will be available at http://localhost:5000")
+    logger.info("Health check: http://localhost:5000/api/health")
+    app.run(debug=True, host='0.0.0.0', port=5000)

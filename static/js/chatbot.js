@@ -236,7 +236,14 @@ async function processMessage(message) {
                 'Content-Type': 'application/json',
             },
             body: JSON.stringify({
-                message: message
+                message: message,
+                // Send a compact recent history window for context (last 6 turns)
+                history: messageHistory.slice(-6).map(h => ({
+                    type: h.type,
+                    message: h.message,
+                    // avoid sending bulky assistant payloads; include minimal info
+                    response_summary: h.response?.conversational_summary
+                }))
             }),
             signal: controller.signal
         });
@@ -334,7 +341,7 @@ function addAIResponse(response) {
     try {
         // Normalize backend response to the structure the UI expects
         const normalized = normalizeAIResponse(response);
-        const content = generateAIResponseHTML(normalized);
+        const content = generateAIResponseHTML(normalized, response);
     
         messageDiv.innerHTML = `
             <div class="message-avatar">
@@ -426,11 +433,17 @@ function normalizeAIResponse(resp) {
 /**
  * Generate HTML for AI response
  */
-function generateAIResponseHTML(response) {
+function generateAIResponseHTML(response, raw = {}) {
     const riskLevel = response.risk_assessment.category.toLowerCase();
+    const convo = raw.conversational_summary;
+    const followUps = raw.follow_up_questions || [];
     
     return `
         <div class="risk-analysis-response">
+            ${convo ? `
+            <div class="message-text" style="border-left: 4px solid var(--primary-color); background: rgba(59, 130, 246, 0.06); margin-bottom: 1rem;">
+                ${escapeHtml(convo)}
+            </div>` : ''}
             <!-- Response Header -->
             <div class="response-header">
                 <div class="supplier-info">
@@ -454,7 +467,10 @@ function generateAIResponseHTML(response) {
                 <p class="risk-description">${response.risk_assessment.level_description}</p>
                 ${response.risk_assessment.key_factors.length > 0 ? `
                     <div class="key-factors">
-                        <strong>Key Risk Factors:</strong> ${response.risk_assessment.key_factors.join(', ')}
+                        <strong>Key Risk Factors:</strong>
+                        <div class="chips">
+                            ${response.risk_assessment.key_factors.map(k => `<span class="chip">${escapeHtml(k)}</span>`).join('')}
+                        </div>
                     </div>
                 ` : ''}
             </div>
@@ -485,12 +501,14 @@ function generateAIResponseHTML(response) {
                     <h4 class="section-title">
                         <i class="fas fa-clock"></i> Implementation Timeline
                     </h4>
-                    ${Object.entries(response.timeline).map(([phase, description]) => `
-                        <div class="timeline-item">
-                            <div class="timeline-phase">${phase.replace('_', ' ').toUpperCase()}:</div>
-                            <div class="timeline-description">${description}</div>
-                        </div>
-                    `).join('')}
+                    <div class="timeline-grid">
+                        ${Object.entries(response.timeline).map(([phase, description]) => `
+                            <div class="timeline-card">
+                                <div class="timeline-phase">${phase.replace('_', ' ').toUpperCase()}</div>
+                                <div class="timeline-description">${escapeHtml(String(description))}</div>
+                            </div>
+                        `).join('')}
+                    </div>
                 </div>
                 
                 <!-- Strategic Recommendations -->
@@ -499,9 +517,24 @@ function generateAIResponseHTML(response) {
                         <h4 class="section-title">
                             <i class="fas fa-lightbulb"></i> Strategic Recommendations
                         </h4>
-                        ${response.strategic_recommendations.map(rec => `
-                            <div class="recommendation-item">${rec}</div>
-                        `).join('')}
+                        <div class="recommendations-grid">
+                            ${response.strategic_recommendations.map(rec => {
+                                if (typeof rec === 'string') {
+                                    return `<div class=\"recommendation-card\">${escapeHtml(rec)}</div>`;
+                                }
+                                const category = rec.category ? `<span class=\"rec-category\">${escapeHtml(rec.category)}</span>` : '';
+                                const impact = rec.impact ? `<span class=\"rec-impact\" data-impact=\"${escapeHtml(rec.impact.toLowerCase())}\">${escapeHtml(rec.impact)}</span>` : '';
+                                const title = rec.recommendation ? `<div class=\"rec-title\">${escapeHtml(rec.recommendation)}</div>` : '';
+                                const details = rec.details ? `<div class=\"rec-details\">${escapeHtml(rec.details)}</div>` : '';
+                                return `
+                                    <div class=\"recommendation-card\">
+                                        <div class=\"rec-meta\">${category}${impact}</div>
+                                        ${title}
+                                        ${details}
+                                    </div>
+                                `;
+                            }).join('')}
+                        </div>
                     </div>
                 ` : ''}
                 
@@ -522,15 +555,33 @@ function generateAIResponseHTML(response) {
                     <h4 class="section-title">
                         <i class="fas fa-chart-line"></i> Monitoring Plan
                     </h4>
-                    <div class="monitoring-details">
-                        <p><strong>Frequency:</strong> ${response.monitoring.frequency}</p>
-                        <p><strong>Key Metrics:</strong> ${response.monitoring.key_metrics.join(', ')}</p>
-                        <p><strong>Escalation Triggers:</strong></p>
-                        <ul>
-                            ${response.monitoring.escalation_triggers.map(trigger => `<li>${trigger}</li>`).join('')}
-                        </ul>
+                    <div class="monitoring-grid">
+                        <div class="monitoring-card">
+                            <div class="monitoring-title">Frequency</div>
+                            <div class="monitoring-body">${escapeHtml(response.monitoring.frequency)}</div>
+                        </div>
+                        <div class="monitoring-card">
+                            <div class="monitoring-title">Key Metrics</div>
+                            <div class="chips">${response.monitoring.key_metrics.map(m => `<span class="chip">${escapeHtml(m)}</span>`).join('')}</div>
+                        </div>
+                        <div class="monitoring-card">
+                            <div class="monitoring-title">Escalation Triggers</div>
+                            <ul class="list-tight">
+                                ${response.monitoring.escalation_triggers.map(trigger => `<li>${escapeHtml(trigger)}</li>`).join('')}
+                            </ul>
+                        </div>
                     </div>
                 </div>
+
+                ${followUps.length ? `
+                <div class="response-section">
+                    <h4 class="section-title">
+                        <i class="fas fa-comments"></i> Want me to take this further?
+                    </h4>
+                    <div class="follow-ups">
+                        ${followUps.map(q => `<button class="example-btn" style="margin: 0.25rem 0; display: block;">${escapeHtml(q)}</button>`).join('')}
+                    </div>
+                </div>` : ''}
             </div>
             
             <!-- Footer -->
