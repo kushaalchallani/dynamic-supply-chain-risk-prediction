@@ -97,7 +97,7 @@ class ConfigurationManager:
             model_path=Path(config.model_path),
             all_params=params,
             metric_file_name=Path(config.metric_file_name),
-            target_column=params.target_column,
+            target_column=self.params.target_column,
             mlflow_uri=config.mlflow_uri
         )
         

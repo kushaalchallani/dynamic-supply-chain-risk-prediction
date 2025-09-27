@@ -49,7 +49,6 @@ def create_directories(path_to_directories: list, verbose=True):
             logger.info(f"Created directory at: {path}")
 
 
-@ensure_annotations
 def save_json(path: Path, data: dict):
     """Save JSON data
     
@@ -86,7 +85,6 @@ def load_json(path: Path) -> ConfigBox:
         raise e
 
 
-@ensure_annotations
 def save_bin(data: Any, path: Path):
     """Save binary file using joblib
     
@@ -102,7 +100,6 @@ def save_bin(data: Any, path: Path):
         raise e
 
 
-@ensure_annotations
 def load_bin(path: Path) -> Any:
     """Load binary data using joblib
     

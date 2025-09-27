@@ -9,6 +9,11 @@ ModelTrainer:
   metric_threshold: 0.6
   overfitting_threshold: 0.02
 
+# Model Evaluation Configuration
+ModelEvaluation:
+  metric_threshold: 0.6
+  change_threshold: 0.02
+
 # Random Forest parameters
 random_forest:
   n_estimators: 100

@@ -150,7 +150,7 @@ class ModelEvaluation:
             
             # Create comprehensive evaluation report
             evaluation_report = {
-                'model_path': self.config.model_path,
+                'model_path': str(self.config.model_path),
                 'training_metrics': train_metrics,
                 'test_metrics': test_metrics,
                 'data_info': {
@@ -171,7 +171,7 @@ class ModelEvaluation:
             # Save evaluation report
             create_directories([self.config.root_dir])
             report_path = os.path.join(self.config.root_dir, "evaluation_report.json")
-            save_json(evaluation_report, report_path)
+            save_json(report_path, evaluation_report)
             
             # Feature importance (if available)
             if hasattr(model, 'feature_importances_'):
