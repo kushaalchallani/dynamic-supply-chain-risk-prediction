@@ -388,9 +388,11 @@ function addAIResponse(response) {
     messageDiv.className = 'message assistant';
     
     try {
-        // Handle fast vs full responses
+        // Handle small-talk, fast, vs full responses
         let content = '';
-        if (response && response.fast) {
+        if (response && response.small_talk) {
+            content = generateSmallTalkHTML(response);
+        } else if (response && response.fast) {
             content = generateFastResponseHTML(response);
         } else {
             // Normalize backend response to the structure the UI expects
@@ -459,6 +461,33 @@ function addAIResponse(response) {
  */
 function normalizeAIResponse(resp) {
     try {
+        // Accept route enhanced responses directly by mapping route_info → display fields
+        if (resp && resp.message_type === 'route_risk_analysis' && resp.risk_assessment) {
+            const ri = resp.route_info || {};
+            const name = (ri.origin && ri.destination) ? `${ri.origin} → ${ri.destination}` : 'Shipping Route';
+            return {
+                success: true,
+                supplier_info: {
+                    // Reuse schema to keep UI simple, but represent a route
+                    name: name,
+                    id: 'ROUTE',
+                    location: ri.distance || ri.estimated_transit_time || '—',
+                    tier: '—'
+                },
+                risk_assessment: {
+                    score: Number(resp.risk_assessment.score),
+                    category: resp.risk_assessment.category,
+                    level_description: resp.risk_assessment.level_description,
+                    key_factors: resp.risk_assessment.key_risk_factors || [],
+                    confidence: resp.risk_assessment.confidence || 'High'
+                },
+                action_plan: Array.isArray(resp.action_plan) ? resp.action_plan : [],
+                timeline: resp.timeline || {},
+                strategic_recommendations: Array.isArray(resp.strategic_recommendations) ? resp.strategic_recommendations : [],
+                next_steps: Array.isArray(resp.next_steps) ? resp.next_steps : [],
+                monitoring: resp.monitoring || { frequency: 'Per-shipment updates', key_metrics: ['Transit status'], escalation_triggers: ['Severe delays'] }
+            };
+        }
         // Already in expected format
         if (resp && resp.supplier_info && resp.risk_assessment) {
             return resp;
@@ -691,9 +720,9 @@ function generateAIResponseHTML(response, raw = {}) {
  * Generate HTML for fast/minimal responses (top-level scope)
  */
 function generateFastResponseHTML(raw) {
-    const pred = raw.prediction || {};
-    const score = Math.round((pred.risk_score ?? 0) * 100) / 100;
-    const category = (pred.risk_category || 'Medium');
+    const pred = raw && raw.prediction ? raw.prediction : {};
+    const score = typeof pred.risk_score === 'number' ? Math.round(pred.risk_score * 100) / 100 : 0;
+    const category = pred.risk_category || 'Medium';
     const riskLevel = category.toLowerCase();
     const reply = raw.reply ? escapeHtml(raw.reply) : '';
     const appliedThink = typeof raw.applied_think_ms === 'number' ? `${raw.applied_think_ms} ms` : '—';
@@ -727,17 +756,25 @@ function generateFastResponseHTML(raw) {
             </div>
         </div>` : '';
 
-    // Button to request full analysis (use distinct class to avoid example binding)
-    const fullBtn = `<button class="full-btn" data-full="1" style="margin-top: 0.75rem;">Show full analysis</button>`;
+    // Include both the original message and the fast fingerprint so full analysis can reuse prediction
+    const origMsg = raw.request_message ? String(raw.request_message) : '';
+    const anchorFp = raw.anchor_fp ? String(raw.anchor_fp) : '';
+    const fullBtn = `<button class="full-btn" data-full="1" data-orig="${escapeHtml(origMsg)}" data-anchor="${escapeHtml(anchorFp)}" style="margin-top: 0.75rem;">Show full analysis</button>`;
 
-    // Attach delegated handler: clicking this button will resend the last message with fast=false
     setTimeout(() => {
         document.querySelectorAll('button[data-full="1"]').forEach(btn => {
+            if (btn.dataset.bound === '1') return;
+            btn.dataset.bound = '1';
             btn.addEventListener('click', () => {
-                const lastUser = [...messageHistory].reverse().find(m => m.type === 'user');
-                if (lastUser) {
-                    // Send again with fast=false
-                    sendFullAnalysis(lastUser.message);
+                const text = btn.getAttribute('data-orig');
+                const fp = btn.getAttribute('data-anchor');
+                if (text && text.trim()) {
+                    sendFullAnalysis(text, fp);
+                } else {
+                    const lastUser = [...messageHistory].reverse().find(m => m.type === 'user');
+                    if (lastUser) {
+                        sendFullAnalysis(lastUser.message, fp || undefined);
+                    }
                 }
             });
         });
@@ -1149,24 +1186,28 @@ function generateUUID() {
     });
 }
 
-async function sendFullAnalysis(originalMessage) {
+async function sendFullAnalysis(originalMessage, anchorFp) {
     if (isProcessing) return;
     try {
         isProcessing = true;
         showTyping();
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 30000);
+        const body = {
+            message: originalMessage,
+            session_id: sessionId || generateUUID(),
+            remember: CHAT_CONFIG.REMEMBER_DEFAULT,
+            think_ms: CHAT_CONFIG.THINK_MS_DEFAULT,
+            fast: false,
+            history: messageHistory.slice(-6).map(h => ({ type: h.type, message: h.message, response_summary: h.response?.conversational_summary }))
+        };
+        if (anchorFp) {
+            body.anchor_fp = anchorFp;
+        }
         const response = await fetch(CHAT_ENDPOINTS.chat, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                message: originalMessage,
-                session_id: sessionId || generateUUID(),
-                remember: CHAT_CONFIG.REMEMBER_DEFAULT,
-                think_ms: CHAT_CONFIG.THINK_MS_DEFAULT,
-                fast: false,
-                history: messageHistory.slice(-6).map(h => ({ type: h.type, message: h.message, response_summary: h.response?.conversational_summary }))
-            }),
+            body: JSON.stringify(body),
             signal: controller.signal
         });
         clearTimeout(timeoutId);
@@ -1218,4 +1259,19 @@ function bindExampleButtonsWithin(container) {
             }
         });
     });
+}
+
+/**
+ * Generate HTML for small-talk responses
+ */
+function generateSmallTalkHTML(raw) {
+    const reply = raw.reply ? escapeHtml(String(raw.reply)) : 'How can I help with supplier or route risk today?';
+    const suggestions = Array.isArray(raw.suggestions) ? raw.suggestions : [];
+    const buttons = suggestions.map(s => `<button class="example-btn" style="margin: 0.25rem 0; display: inline-block;">${escapeHtml(String(s))}</button>`).join(' ');
+    return `
+        <div class="message-text" style="border-left: 4px solid var(--primary-color); background: rgba(59,130,246,0.06);">
+            <p>${reply}</p>
+            ${buttons ? `<div style="margin-top: 0.5rem;">${buttons}</div>` : ''}
+        </div>
+    `;
 }

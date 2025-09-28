@@ -132,6 +132,51 @@ def compute_risk_management_estimate(keywords: list[str], risk_score: float, cat
         'priority': priority,
     }
 
+# --- Small talk detection ---
+SMALL_TALK_PATTERNS = [
+    (re.compile(r"^(hi|hello|hey|yo|hiya|howdy)\b", re.IGNORECASE), 'greeting'),
+    (re.compile(r"\b(good\s*(morning|afternoon|evening))\b", re.IGNORECASE), 'greeting'),
+    (re.compile(r"\b(how\s*are\s*you|what's\s*up|sup)\b", re.IGNORECASE), 'chitchat'),
+    (re.compile(r"\b(help|what\s*can\s*you\s*do|how\s*to\s*use)\b", re.IGNORECASE), 'help'),
+    (re.compile(r"\b(thanks|thank\s*you|ty)\b", re.IGNORECASE), 'thanks'),
+    (re.compile(r"\b(bye|goodbye|see\s*ya|see\s*you)\b", re.IGNORECASE), 'goodbye'),
+    (re.compile(r"\b(repeat|again|same\s*(report|analysis|one))\b", re.IGNORECASE), 'repeat'),
+]
+
+def detect_small_talk(message: str) -> Optional[Dict[str, str]]:
+    msg = (message or '').strip()
+    if not msg:
+        return None
+    # Normalize repeated letters (heyy -> hey, hiii -> hi)
+    base = re.sub(r'[\s\t\n\r]+', ' ', msg)
+    base = re.sub(r'[!\.\?]+$', '', base)
+    collapsed = re.sub(r'([a-zA-Z])\1{1,}', r'\1', base)
+
+    words = base.split()
+    word_count = len(words)
+
+    # Helper to avoid small-talk if the message clearly requests analysis
+    if re.search(r'(analy[sz]e|evaluate|assessment|risk|route|from\s+.+\s+to\s+|supplier|shipping)', msg, re.IGNORECASE):
+        return None
+
+    # Very short messages likely small talk; test both raw and collapsed
+    if word_count <= 2:
+        to_test = [msg, base, collapsed]
+        for text in to_test:
+            for rx, intent in SMALL_TALK_PATTERNS:
+                if rx.search(text):
+                    return {'intent': intent}
+
+        # Additional lenient greeting forms
+        if re.match(r'^h(i+|e+y+|ello+)$', collapsed, re.IGNORECASE):
+            return {'intent': 'greeting'}
+
+    # For longer messages, only treat explicit help/thanks/goodbye as small talk
+    for rx, intent in SMALL_TALK_PATTERNS:
+        if intent in ('help', 'thanks', 'goodbye') and rx.search(collapsed):
+            return {'intent': intent}
+    return None
+
 # Small helper to fingerprint supplier data for caching
 def _fingerprint_payload(payload: dict) -> str:
     try:
@@ -183,7 +228,16 @@ def _save_session_to_disk(session_id: str, sess: Dict[str, Any]) -> None:
 def _get_session(session_id: str) -> Dict[str, Any]:
     sess = SESSION_STORE.get(session_id)
     if not sess:
-        sess = _load_session_from_disk(session_id) or {'history': [], 'last_supplier_data': None, 'last_route_metadata': None, 'last_prediction': None}
+        sess = _load_session_from_disk(session_id) or {
+            'history': [],
+            'last_supplier_data': None,
+            'last_route_metadata': None,
+            'last_prediction': None,
+            'last_request_message': None,
+            'last_fast_fp': None,
+            'last_fast_prediction': None,
+            'predictions_by_message': {}
+        }
         SESSION_STORE[session_id] = sess
     return sess
 
@@ -1390,7 +1444,7 @@ def chat_analyze():
             turn_index = 0
         t0 = time.perf_counter()
 
-        # Session & memory
+    # Session & memory
         session_id = data.get('session_id') or str(uuid.uuid4())
         remember = bool(data.get('remember', True))
         session = _get_session(session_id)
@@ -1409,6 +1463,92 @@ def chat_analyze():
         except Exception:
             req_think_ms = 0
         applied_think_ms = req_think_ms if req_think_ms else default_think_ms
+
+        # Small-talk short-circuit
+        st = detect_small_talk(message)
+        if st and st.get('intent') == 'repeat':
+            # If user asks to repeat, return the last analysis deterministically from session
+            last_data = session.get('last_supplier_data')
+            last_pred = session.get('last_prediction')
+            if last_data and last_pred:
+                # Optional small "thinking"
+                if applied_think_ms > 0:
+                    try:
+                        time.sleep(min(600, applied_think_ms) / 1000.0)
+                    except Exception:
+                        pass
+                enhanced = generate_enhanced_response(
+                    last_data,
+                    last_pred,
+                    message,
+                    route_metadata=session.get('last_route_metadata'),
+                    analysis_type='supplier_analysis',
+                    extracted_info=None,
+                    turn_index=len(session.get('history', [])),
+                )
+                if isinstance(enhanced, dict):
+                    enhanced.setdefault('success', True)
+                    enhanced['replayed_previous'] = True
+                    enhanced['applied_think_ms'] = applied_think_ms
+                    enhanced['latency_ms'] = int((time.perf_counter() - t0) * 1000)
+                    enhanced['session_id'] = session_id
+                try:
+                    # Append brief history
+                    sess_hist = session.get('history', [])
+                    sess_hist.append({'type': 'user', 'text': message})
+                    sess_hist.append({'type': 'assistant', 'summary': enhanced.get('reply') if isinstance(enhanced, dict) else 'replayed'})
+                    session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
+                    _save_session_to_disk(session_id, session)
+                except Exception:
+                    pass
+                return jsonify(enhanced)
+            # No previous context
+            suggestions = [
+                'Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs',
+                'Route Mumbai to Singapore, monsoon season concerns',
+            ]
+            return jsonify({'success': True, 'small_talk': True, 'intent': 'repeat', 'reply': 'I don\'t have a previous analysis in this session. Try one of these to get started:', 'suggestions': suggestions, 'session_id': session_id})
+
+        if st:
+            # Optional small "thinking"
+            if applied_think_ms > 0:
+                try:
+                    time.sleep(min(600, applied_think_ms) / 1000.0)  # cap to 600ms for snappy UX
+                except Exception:
+                    pass
+            intent = st.get('intent')
+            suggestions = [
+                'Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs',
+                'Route Mumbai to Singapore, monsoon season concerns',
+                'Evaluate ManufacturingPlus in India, financial issues but quality products'
+            ]
+            reply_map = {
+                'greeting': "Hi! I can assess supplier or route risks. Tell me a supplier name and a few details (location, quality, delivery, costs), or describe a route (from → to, cargo, season).",
+                'chitchat': "I’m doing well—ready to help with supply chain risk. Want examples?",
+                'help': "You can type natural language like: 'Analyze <Supplier> in <Country>, good quality but late deliveries' or 'Route <Origin> to <Destination>, monsoon season'.",
+                'thanks': "You’re welcome! Need a quick supplier or route check?",
+                'goodbye': "Bye! Ping me any time for a quick risk snapshot.",
+            }
+            minimal = {
+                'success': True,
+                'small_talk': True,
+                'intent': intent,
+                'reply': reply_map.get(intent, 'How can I help with supplier or route risk today?'),
+                'suggestions': suggestions,
+                'latency_ms': int((time.perf_counter() - t0) * 1000),
+                'applied_think_ms': applied_think_ms,
+                'session_id': session_id,
+            }
+            # Update session history
+            try:
+                sess_hist = session.get('history', [])
+                sess_hist.append({'type': 'user', 'text': message})
+                sess_hist.append({'type': 'assistant', 'summary': minimal.get('reply')})
+                session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
+                _save_session_to_disk(session_id, session)
+            except Exception:
+                pass
+            return jsonify(minimal)
 
     # Prefer centralized service
         extracted = None
@@ -1463,7 +1603,9 @@ def chat_analyze():
             enable_rt = False
 
         enriched_supplier_data = dict(supplier_data)
-        if (not fast) and enable_rt and compute_realtime_features is not None:
+        # Anchor fingerprint from fast response to keep full analysis consistent
+        anchor_fp = data.get('anchor_fp')
+        if (not fast) and enable_rt and compute_realtime_features is not None and not anchor_fp:
             try:
                 origin = None
                 destination = None
@@ -1507,13 +1649,33 @@ def chat_analyze():
         except NameError:
             _PREDICTION_CACHE = {}
 
-        if fast and fp in _PREDICTION_CACHE:
-            prediction_result = _PREDICTION_CACHE[fp]
+        # Select prediction deterministically
+        if anchor_fp and anchor_fp in _PREDICTION_CACHE:
+            prediction_result = _PREDICTION_CACHE[anchor_fp]
+        elif anchor_fp:
+            # Session fallback: if anchor provided but cache missed (e.g., after restart), try session
+            sess_fp = session.get('last_fast_fp')
+            sess_pred = session.get('last_fast_prediction')
+            if sess_fp == anchor_fp and isinstance(sess_pred, dict):
+                prediction_result = sess_pred
+            elif fast and fp in _PREDICTION_CACHE:
+                prediction_result = _PREDICTION_CACHE[fp]
+            else:
+                prediction_result = predictor.predict_from_dict(enriched_supplier_data)
         else:
-            prediction_result = predictor.predict_from_dict(enriched_supplier_data)
-            if fast:
-                # Store only in fast mode to limit memory churn
-                _PREDICTION_CACHE[fp] = prediction_result
+            # Try deterministic mapping by normalized request text
+            norm_q = re.sub(r'\s+', ' ', message.strip().lower()) if message else ''
+            by_msg = session.get('predictions_by_message') or {}
+            if not fast and norm_q in by_msg and isinstance(by_msg[norm_q], dict):
+                prediction_result = by_msg[norm_q]
+            elif fast and fp in _PREDICTION_CACHE:
+                prediction_result = _PREDICTION_CACHE[fp]
+            else:
+                prediction_result = predictor.predict_from_dict(enriched_supplier_data)
+
+        # Cache fast prediction
+        if fast and fp not in _PREDICTION_CACHE:
+            _PREDICTION_CACHE[fp] = prediction_result
 
         t_predict_end = time.perf_counter()
 
@@ -1553,6 +1715,8 @@ def chat_analyze():
                 'latency_ms': latency_ms,
                 'prediction': prediction_result,
                 'extracted': extracted.get('extracted_info') if isinstance(extracted, dict) else None,
+                'anchor_fp': fp,
+                'request_message': message,
                 'reply': compose_human_reply(
                     enriched_supplier_data,
                     prediction_result,
@@ -1586,6 +1750,15 @@ def chat_analyze():
                 if route_metadata:
                     session['last_route_metadata'] = route_metadata
                 session['last_prediction'] = prediction_result
+                session['last_request_message'] = message
+                # Persist fast fingerprint and prediction for deterministic full analysis
+                session['last_fast_fp'] = fp
+                session['last_fast_prediction'] = prediction_result
+                # Also map normalized message → prediction for replay
+                norm_q = re.sub(r'\s+', ' ', message.strip().lower()) if message else ''
+                by_msg = session.get('predictions_by_message') or {}
+                by_msg[norm_q] = prediction_result
+                session['predictions_by_message'] = by_msg
                 # Append brief history
                 sess_hist = session.get('history', [])
                 sess_hist.append({'type': 'user', 'text': message})
@@ -1610,6 +1783,7 @@ def chat_analyze():
             # Attach timing for observability
             enhanced['latency_ms'] = int((time.perf_counter() - t0) * 1000)
             enhanced['applied_think_ms'] = applied_think_ms
+            enhanced['request_message'] = message
             enhanced['thinking'] = {
                 'stages': {
                     'extract_ms': int((t_extract_end - t0) * 1000),
@@ -1625,6 +1799,12 @@ def chat_analyze():
             if route_metadata:
                 session['last_route_metadata'] = route_metadata
             session['last_prediction'] = prediction_result
+            session['last_request_message'] = message
+            # Map normalized message → prediction for deterministic replay
+            norm_q = re.sub(r'\s+', ' ', message.strip().lower()) if message else ''
+            by_msg = session.get('predictions_by_message') or {}
+            by_msg[norm_q] = prediction_result
+            session['predictions_by_message'] = by_msg
             sess_hist = session.get('history', [])
             sess_hist.append({'type': 'user', 'text': message})
             if isinstance(enhanced, dict):
