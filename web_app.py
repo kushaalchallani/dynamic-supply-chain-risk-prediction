@@ -15,6 +15,12 @@ import traceback
 import re
 import random
 import logging
+import time
+import hashlib
+from functools import lru_cache
+import uuid
+import math
+from typing import Optional, Dict, Any, List
 
 app = Flask(__name__)
 CORS(app)
@@ -26,6 +32,195 @@ handler = logging.StreamHandler()
 formatter = logging.Formatter('[%(asctime)s] %(levelname)s in %(module)s: %(message)s')
 handler.setFormatter(formatter)
 logger.addHandler(handler)
+
+# Precompiled regex and constants for faster extraction
+ROUTE_PATTERN = re.compile(r'from\s+([A-Za-z\s,]+?)\s+to\s+([A-Za-z\s,]+)', re.IGNORECASE)
+NAME_PATTERNS = [
+    # Quoted company names after verbs or keywords (case-insensitive)
+    re.compile(r'(?:analyze|evaluate|check|assess|supplier|vendor|company)\s+"([^"]+)"', re.IGNORECASE),
+    # After verbs (case-insensitive), capture words even if lowercase
+    re.compile(r'(?:analyze|evaluate|check|assess)\s+([A-Za-z0-9][a-zA-Z0-9\s&\.-]+?)(?:\s+from|\s+in|\s+,|$)', re.IGNORECASE),
+    # After supplier/vendor/company keywords (case-insensitive)
+    re.compile(r'(?:supplier|vendor|company)\s+([A-Za-z0-9][a-zA-Z0-9\s&\.-]+?)(?:\s+from|\s+in|\s+,|$)', re.IGNORECASE),
+    # Leading token line (still prefer capitalized, but fallback if earlier patterns miss)
+    re.compile(r'^([A-Za-z0-9][a-zA-Z0-9\s&\.-]+?)(?:\s+from|\s+in|\s+,|$)')
+]
+
+# Lightweight keyword extraction for personalization
+KEYWORD_MAP = {
+    # Logistics & timing
+    r"delay|late|slippage|slip|backlog|congestion|port|bottleneck": "delays",
+    r"lead time|leadtime|turnaround|tat": "lead_time",
+    r"capacity|shortage|constraint|overload": "capacity",
+    # Quality & production
+    r"quality|defect|rejection|scrap|rework": "quality",
+    r"yield|throughput|oee": "production",
+    # Finance & cost
+    r"price|cost|inflation|volatility|fx|currency": "cost",
+    r"financial|bankrupt|insolv|credit|cash flow|cashflow": "financial",
+    # External risks
+    r"weather|storm|flood|cyclone|typhoon|earthquake|wildfire|rain": "weather",
+    r"geopolit|sanction|trade war|tariff|embargo|political|strike": "geopolitical",
+    # Compliance
+    r"customs|documentation|compliance|regulation|permit": "compliance",
+    # Inventory
+    r"stockout|stock-out|safety stock|buffer|inventory": "inventory",
+}
+
+def extract_context_keywords(message: str) -> list[str]:
+    try:
+        found = []
+        for pattern, tag in KEYWORD_MAP.items():
+            if re.search(pattern, message, flags=re.IGNORECASE):
+                found.append(tag)
+        # Deduplicate and keep deterministic order
+        return sorted(set(found))
+    except Exception:
+        return []
+
+def tailor_bullets_by_keywords(keywords: list[str]) -> list[str]:
+    bullets = []
+    if 'delays' in keywords or 'lead_time' in keywords:
+        bullets.append('Add a 10–20% lead-time buffer and align on milestone checkpoints.')
+    if 'quality' in keywords:
+        bullets.append('Run a short capability audit and tighten incoming QC for 2 weeks.')
+    if 'weather' in keywords:
+        bullets.append('Plan around the safer weather window; enable active shipment tracking.')
+    if 'geopolitical' in keywords:
+        bullets.append('Validate export controls and consider dual-sourcing in a lower-risk region.')
+    if 'cost' in keywords:
+        bullets.append('Negotiate indexed pricing or shorter contract tenors to limit exposure.')
+    if 'financial' in keywords:
+        bullets.append('Request updated financials; secure partial prepayment terms if needed.')
+    if 'capacity' in keywords:
+        bullets.append('Lock capacity with a volume commit, and set an expediting fallback.')
+    if 'compliance' in keywords:
+        bullets.append('Pre-validate customs docs and create a one-page checklist for the team.')
+    if 'inventory' in keywords:
+        bullets.append('Increase safety stock temporarily and review reorder points.')
+    # Limit to 2 tailored bullets for brevity
+    return bullets[:2]
+
+def compute_risk_management_estimate(keywords: list[str], risk_score: float, category: str) -> dict:
+    # Very light heuristic: estimate potential risk reduction if tailored actions are executed
+    weights = {
+        'delays': (5, 8), 'lead_time': (4, 7), 'quality': (4, 7), 'weather': (6, 10), 'geopolitical': (3, 6),
+        'cost': (2, 5), 'financial': (3, 6), 'capacity': (4, 7), 'compliance': (2, 4), 'inventory': (3, 5)
+    }
+    lo = hi = 0
+    for k in sorted(set(keywords)):
+        w = weights.get(k)
+        if w:
+            lo += w[0]
+            hi += w[1]
+    # Scale down if already low risk
+    if category == 'Low':
+        lo = max(1, int(lo * 0.5)) if lo else 0
+        hi = max(2, int(hi * 0.5)) if hi else 0
+    # Cap reduction to avoid negative projected scores
+    lo = min(lo, int(min(risk_score, 25)))
+    hi = min(hi, int(min(risk_score, 35)))
+    # Choose window based on category
+    window = '2-4 weeks' if category == 'High' else '3-6 weeks' if category == 'Medium' else '4-8 weeks'
+    mid = (lo + hi) // 2 if (lo or hi) else 0
+    projected = max(0, int(round(risk_score - mid)))
+    priority = 'High' if category == 'High' or hi >= 8 else 'Medium' if hi >= 4 else 'Low'
+    return {
+        'expected_reduction_points': {'min': lo, 'max': hi},
+        'projected_score_after_actions': projected,
+        'suggested_time_window': window,
+        'priority': priority,
+    }
+
+# Small helper to fingerprint supplier data for caching
+def _fingerprint_payload(payload: dict) -> str:
+    try:
+        # Stable canonical form: sort keys and use JSON dump
+        canon = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+    except Exception:
+        return str(hash(str(payload)))
+
+# Lightweight LRU cache just for prediction results
+@lru_cache(maxsize=512)
+def _cached_predict(fingerprint: str, enriched_supplier_data_json: str, analysis_type: str) -> dict:
+    # The actual prediction is still performed in the endpoint; this stub is just for the cache signature
+    # We return a marker; the endpoint decides to use the cache or compute
+    return {}
+
+# Simple session memory with persistence
+SESSION_STORE: Dict[str, Dict[str, Any]] = {}
+MAX_SESSION_HISTORY = 20
+
+# Sessions persisted under artifacts/sessions
+SESSIONS_DIR = Path(__file__).parent / 'artifacts' / 'sessions'
+try:
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass
+
+def _session_file(session_id: str) -> Path:
+    return SESSIONS_DIR / f"{session_id}.json"
+
+def _load_session_from_disk(session_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        p = _session_file(session_id)
+        if p.exists():
+            with p.open('r', encoding='utf-8') as f:
+                return json.load(f)
+    except Exception:
+        return None
+    return None
+
+def _save_session_to_disk(session_id: str, sess: Dict[str, Any]) -> None:
+    try:
+        p = _session_file(session_id)
+        with p.open('w', encoding='utf-8') as f:
+            json.dump(sess, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def _get_session(session_id: str) -> Dict[str, Any]:
+    sess = SESSION_STORE.get(session_id)
+    if not sess:
+        sess = _load_session_from_disk(session_id) or {'history': [], 'last_supplier_data': None, 'last_route_metadata': None, 'last_prediction': None}
+        SESSION_STORE[session_id] = sess
+    return sess
+
+from typing import Tuple
+
+def _merge_with_memory(current: Dict[str, Any], previous: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], List[str]]:
+    if not previous:
+        return current, []
+    filled = []
+    merged = dict(current)
+    for k, v in previous.items():
+        if k not in merged or merged[k] in (None, '', 'Unknown Company'):
+            merged[k] = v
+            filled.append(k)
+    return merged, filled
+
+def summarize_session(sess: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        hist = sess.get('history', [])
+        last_assistant = [h.get('summary') for h in hist if isinstance(h, dict) and h.get('type') == 'assistant']
+        last_assistant = [s for s in last_assistant if s]
+        bullets = []
+        for s in last_assistant[-3:]:
+            bullets.append(s if len(s) <= 180 else s[:177] + '...')
+        last_sup = sess.get('last_supplier_data') or {}
+        core = {
+            'total_turns': len(hist),
+            'last_supplier': {
+                'name': last_sup.get('supplier_name'),
+                'country': last_sup.get('country'),
+                'tier': last_sup.get('supplier_tier')
+            },
+            'recent_replies': bullets,
+        }
+        return core
+    except Exception:
+        return {'total_turns': 0, 'recent_replies': []}
 
 # Refactor: import analysis services
 try:
@@ -296,8 +491,7 @@ def extract_route_info(message):
     Returns a dictionary with route details if a route is detected, otherwise None.
     """
     # Example: "Analyze shipping risk from Chennai, India to Tokyo, Japan"
-    route_pattern = r'from\s+([A-Za-z\s,]+?)\s+to\s+([A-Za-z\s,]+)'
-    match = re.search(route_pattern, message, re.IGNORECASE)
+    match = ROUTE_PATTERN.search(message)
     if match:
         origin = match.group(1).strip()
         destination = match.group(2).strip()
@@ -341,15 +535,8 @@ def extract_supplier_info(message):
         message_lower = message.lower()
         
         # Extract company name (first capitalized word or after "analyze"/"evaluate"/"check")
-        name_patterns = [
-            r'(?:analyze|evaluate|check|assess)\s+([A-Z][a-zA-Z0-9\s&\.-]+?)(?:\s+from|\s+in|\s+,)',
-            r'^([A-Z][a-zA-Z0-9\s&\.-]+?)(?:\s+from|\s+in|\s+,)',
-            r'company\s+([A-Z][a-zA-Z0-9\s&\.-]+)',
-            r'supplier\s+([A-Z][a-zA-Z0-9\s&\.-]+)'
-        ]
-        
-        for pattern in name_patterns:
-            match = re.search(pattern, message)
+        for pattern in NAME_PATTERNS:
+            match = pattern.search(message)
             if match:
                 supplier_data['supplier_name'] = match.group(1).strip()
                 break
@@ -515,10 +702,23 @@ def generate_enhanced_response(
         analysis_type='supplier'
     )
 
+    # Tailor by context keywords
+    keywords = extract_context_keywords(original_message)
+    rme = compute_risk_management_estimate(keywords, risk_score, risk_category)
+
     return {
         'success': True,
         'message_type': 'risk_analysis',
         'conversational_summary': conversational_summary,
+        'reply': compose_human_reply(
+            supplier_data,
+            prediction_result,
+            analysis_type=analysis_type,
+            route_metadata=route_metadata,
+            turn_index=turn_index,
+            keywords=keywords,
+            rme=rme,
+        ),
         'supplier_info': {
             'name': supplier_data['supplier_name'],
             'id': supplier_data['supplier_id'],
@@ -542,6 +742,8 @@ def generate_enhanced_response(
             'key_metrics': get_key_metrics_to_monitor(prediction_result.get('key_risk_factors', [])),
             'escalation_triggers': get_escalation_triggers(risk_category)
         },
+        'keywords': keywords,
+        'risk_management_estimate': rme,
         'extracted_from_message': original_message[:100] + '...' if len(original_message) > 100 else original_message,
         'analysis_timestamp': prediction_result.get('timestamp')
     }
@@ -576,10 +778,24 @@ def generate_route_enhanced_response(supplier_data, prediction_result, route_met
         route_metadata=route_metadata,
     )
     
+    # Tailor by context keywords (route has fewer direct impacts but still helpful)
+    dummy_message = f"route {route_metadata.get('origin','')} to {route_metadata.get('destination','')}"
+    keywords = extract_context_keywords(dummy_message)
+    rme = compute_risk_management_estimate(keywords, risk_score, risk_category)
+
     return {
         'success': True,
         'message_type': 'route_risk_analysis',
         'conversational_summary': conversational_summary,
+        'reply': compose_human_reply(
+            supplier_data,
+            prediction_result,
+            analysis_type='route_risk_analysis',
+            route_metadata=route_metadata,
+            turn_index=turn_index,
+            keywords=keywords,
+            rme=rme,
+        ),
         'route_info': {
             'origin': route_metadata['origin'],
             'destination': route_metadata['destination'],
@@ -609,7 +825,9 @@ def generate_route_enhanced_response(supplier_data, prediction_result, route_met
             'optimal_shipping_window': get_optimal_shipping_window(route_metadata),
             'risk_mitigation_strategies': get_route_risk_mitigation(route_metadata),
             'monitoring_checkpoints': get_route_monitoring_points(route_metadata)
-        }
+        },
+        'keywords': keywords,
+        'risk_management_estimate': rme,
     }
 
 def build_conversational_summary(supplier_data, prediction_result, original_message, extracted_info=None, turn_index: int = 0) -> str:
@@ -671,6 +889,89 @@ def build_route_conversational_summary(route_metadata, prediction_result, suppli
         parts.append("All clear — standard tracking should be sufficient here.")
 
     return ' '.join(parts)
+
+def compose_human_reply(
+    supplier_data,
+    prediction_result,
+    analysis_type: str = 'supplier_analysis',
+    route_metadata: dict | None = None,
+    turn_index: int = 0,
+    keywords: list[str] | None = None,
+    rme: dict | None = None,
+) -> str:
+    """Compose a short, human-like reply: one-liner summary + 2-3 quick next steps.
+
+    Keeps it concise for UI chat bubbles while preserving key signal.
+    """
+    try:
+        category = prediction_result.get('risk_category', 'Medium')
+        score = round(float(prediction_result.get('risk_score', 0)), 1)
+
+        # Lightweight variation to avoid identical phrasing every time
+        variants_intro = [
+            "Here’s the quick take — ",
+            "Quick read — ",
+            "In short — ",
+        ]
+        variants_follow = [
+            "Thanks for the follow-up — ",
+            "Appreciate the context — ",
+            "Got it — ",
+        ]
+
+        lead = variants_follow[turn_index % len(variants_follow)] if turn_index else variants_intro[hash(str(supplier_data.get('supplier_name'))) % len(variants_intro)]
+
+        if analysis_type == 'route_risk_analysis' and isinstance(route_metadata, dict):
+            origin = route_metadata.get('origin', 'Origin')
+            destination = route_metadata.get('destination', 'Destination')
+            intro = f"{lead}{origin} → {destination} looks {category.lower()} risk (score {score}/100)."
+        else:
+            name = supplier_data.get('supplier_name', 'this supplier')
+            location = supplier_data.get('country')
+            in_loc = f" in {location}" if location else ""
+            intro = f"{lead}{name}{in_loc} is {category.lower()} risk (score {score}/100)."
+
+        # Pull 2 actionable next steps based on category
+        next_steps = generate_next_steps(category)
+        bullets = []
+        if next_steps:
+            bullets.append(f"- Next: {next_steps[0]}")
+        if len(next_steps) > 1:
+            bullets.append(f"- Also: {next_steps[1]}")
+
+        # Tailor bullets from keywords
+        tb = tailor_bullets_by_keywords(keywords or [])
+        for b in tb:
+            if len(bullets) < 3:
+                bullets.append(f"- Tip: {b}")
+
+        # Add projected impact snippet if available
+        if isinstance(rme, dict) and rme.get('expected_reduction_points'):
+            er = rme['expected_reduction_points']
+            proj = rme.get('projected_score_after_actions')
+            win = rme.get('suggested_time_window')
+            bullets.append(f"- Impact: reduce ~{er['min']}-{er['max']} pts → ~{proj} in {win} (est.)")
+
+        # Add one conversational follow-up prompt
+        try:
+            if analysis_type == 'route_risk_analysis':
+                fu = suggest_follow_up_questions(supplier_data, prediction_result, analysis_type='route', route_metadata=route_metadata)
+            else:
+                fu = suggest_follow_up_questions(supplier_data, prediction_result, analysis_type='supplier')
+            if fu:
+                bullets.append(f"- Want me to: {fu[0]}")
+        except Exception:
+            pass
+
+        return intro + ("\n" + "\n".join(bullets) if bullets else "")
+    except Exception:
+        # Fallback to the existing conversational summary path if anything goes wrong
+        try:
+            if analysis_type == 'route_risk_analysis' and isinstance(route_metadata, dict):
+                return build_route_conversational_summary(route_metadata, prediction_result, supplier_data)
+            return build_conversational_summary(supplier_data, prediction_result, "")
+        except Exception:
+            return "Here’s a quick summary of the risk with a couple of next steps."
 
 def suggest_follow_up_questions(supplier_data, prediction_result, analysis_type='supplier', route_metadata=None):
     """Suggest a few conversational follow-ups to keep the dialogue moving."""
@@ -1080,13 +1381,36 @@ def chat_analyze():
             return jsonify({'success': False, 'error': 'No message provided'}), 400
 
         message = data['message'].strip()
+        # Fast mode can be toggled per-request to minimize latency
+        fast = bool(data.get('fast'))
         history = data.get('history') or []
         try:
             turn_index = len([h for h in history if isinstance(h, dict) and h.get('type') in ('user', 'assistant')])
         except Exception:
             turn_index = 0
+        t0 = time.perf_counter()
 
-        # Prefer centralized service
+        # Session & memory
+        session_id = data.get('session_id') or str(uuid.uuid4())
+        remember = bool(data.get('remember', True))
+        session = _get_session(session_id)
+
+        # Optional thinking delay (env or per-request override)
+        # Environment variable: THINK_DELAY_MS (e.g., 0, 2500, 3500). Default 0.
+        # Per-request: data.think_ms takes precedence if provided.
+        try:
+            default_think_ms = int(os.getenv('THINK_DELAY_MS', '10000'))
+        except Exception:
+            default_think_ms = 0
+        req_think_ms = 0
+        try:
+            if isinstance(data.get('think_ms'), (int, float)):
+                req_think_ms = int(max(0, min(8000, data.get('think_ms'))))
+        except Exception:
+            req_think_ms = 0
+        applied_think_ms = req_think_ms if req_think_ms else default_think_ms
+
+    # Prefer centralized service
         extracted = None
         if extract_supplier_or_route is not None:
             try:
@@ -1096,12 +1420,23 @@ def chat_analyze():
         if not extracted:
             extracted = extract_supplier_info(message)
 
+        t_extract_end = time.perf_counter()
+
         if not extracted or not extracted.get('success'):
             return jsonify({'success': False, 'error': extracted.get('error', 'Failed to analyze message') if isinstance(extracted, dict) else 'Failed to analyze message'}), 400
 
         supplier_data = extracted['data']
         route_metadata = extracted.get('route_metadata')
         analysis_type = extracted.get('analysis_type', 'supplier_analysis')
+
+        # Memory merge: fill missing from last context
+        memory_used = False
+        memory_fields = []
+        if remember and session.get('last_supplier_data') and isinstance(supplier_data, dict):
+            supplier_data, filled = _merge_with_memory(supplier_data, session.get('last_supplier_data'))
+            if filled:
+                memory_used = True
+                memory_fields.extend(filled)
 
         if CustomDataPredictor is None:
             return jsonify({'success': False, 'error': 'Prediction system not available'}), 500
@@ -1110,6 +1445,12 @@ def chat_analyze():
         global predictor
         if predictor is None:
             predictor = CustomDataPredictor()
+
+        # Recompute turn index using session history depth
+        try:
+            turn_index = len(session.get('history', []))
+        except Exception:
+            pass
 
         validation = predictor.validate_input_data(supplier_data)
         if not validation['valid']:
@@ -1122,7 +1463,7 @@ def chat_analyze():
             enable_rt = False
 
         enriched_supplier_data = dict(supplier_data)
-        if enable_rt and compute_realtime_features is not None:
+        if (not fast) and enable_rt and compute_realtime_features is not None:
             try:
                 origin = None
                 destination = None
@@ -1139,8 +1480,121 @@ def chat_analyze():
                             pass
             except Exception as e:
                 logger.warning(f"Realtime signals failed, continuing without: {e}")
+        # Caching: fingerprint enriched payload + analysis_type
+        # Build a robust fingerprint: include raw message token when name/location look generic
+        low_confidence = (
+            not enriched_supplier_data.get('supplier_name') or
+            enriched_supplier_data.get('supplier_name') in ('Unknown Company', 'Unknown')
+        )
+        fp_payload = {
+            'data': enriched_supplier_data,
+            'analysis_type': analysis_type,
+            # If extraction confidence is low, incorporate a light-normalized message to avoid cache collisions
+            'q': re.sub(r'\s+', ' ', message.strip().lower()) if low_confidence else None,
+        }
+        fp = _fingerprint_payload(fp_payload)
+        enriched_json = json.dumps(enriched_supplier_data, sort_keys=True, separators=(",", ":"))
+        cached_marker = _cached_predict(fp, enriched_json, analysis_type)
+        if cached_marker is not None and cached_marker != {}:
+            # Unused path for clarity; by design lru_cache stores only the marker.
+            pass
 
-        prediction_result = predictor.predict_from_dict(enriched_supplier_data)
+        # If present in cache, reconstruct from a simple in-process dict store
+        # Keep a small manual store mapping fingerprint->prediction
+        global _PREDICTION_CACHE
+        try:
+            _PREDICTION_CACHE
+        except NameError:
+            _PREDICTION_CACHE = {}
+
+        if fast and fp in _PREDICTION_CACHE:
+            prediction_result = _PREDICTION_CACHE[fp]
+        else:
+            prediction_result = predictor.predict_from_dict(enriched_supplier_data)
+            if fast:
+                # Store only in fast mode to limit memory churn
+                _PREDICTION_CACHE[fp] = prediction_result
+
+        t_predict_end = time.perf_counter()
+
+        # Apply optional thinking delay late in the pipeline to reflect total contemplation
+        if applied_think_ms > 0:
+            try:
+                time.sleep(applied_think_ms / 1000.0)
+            except Exception:
+                pass
+
+        # In fast mode, skip heavy enhanced response and return minimal payload
+        if fast:
+            t1 = time.perf_counter()
+            latency_ms = int((t1 - t0) * 1000)
+            # Tailor by message keywords
+            kw = extract_context_keywords(message)
+            rme = compute_risk_management_estimate(kw, float(prediction_result.get('risk_score', 0)), prediction_result.get('risk_category', 'Medium'))
+            # Build compact previews so UI does not need to switch immediately
+            compact_plan = []
+            for a in generate_action_plan(enriched_supplier_data, prediction_result)[:2]:
+                compact_plan.append({
+                    'priority': a.get('priority'),
+                    'action': a.get('action'),
+                    'timeline': a.get('estimated_effort') or a.get('timeline')
+                })
+            compact_timeline = generate_timeline(prediction_result.get('risk_category', 'Medium'), prediction_result.get('key_risk_factors', []))
+            if isinstance(compact_timeline, dict):
+                # Keep only immediate and short_term keys if present
+                keys = ['immediate', 'short_term']
+                compact_timeline = {k: compact_timeline[k] for k in keys if k in compact_timeline}
+            # Suggest upgrading to full when warranted
+            risk_cat = prediction_result.get('risk_category', 'Medium')
+            full_recommended = bool(risk_cat == 'High' or ('geopolitical' in kw) or ('compliance' in kw) or ('financial' in kw))
+            minimal = {
+                'success': True,
+                'fast': True,
+                'latency_ms': latency_ms,
+                'prediction': prediction_result,
+                'extracted': extracted.get('extracted_info') if isinstance(extracted, dict) else None,
+                'reply': compose_human_reply(
+                    enriched_supplier_data,
+                    prediction_result,
+                    analysis_type=analysis_type,
+                    route_metadata=route_metadata,
+                    turn_index=turn_index,
+                    keywords=kw,
+                    rme=rme,
+                ),
+                'keywords': kw,
+                'risk_management_estimate': rme,
+                'preview': {
+                    'action_plan': compact_plan,
+                    'timeline': compact_timeline,
+                },
+                'full_recommended': full_recommended,
+                'applied_think_ms': applied_think_ms,
+                'thinking': {
+                    'stages': {
+                        'extract_ms': int((t_extract_end - t0) * 1000),
+                        'predict_ms': int((t_predict_end - t_extract_end) * 1000),
+                        'tailor_ms': int((t1 - t_predict_end) * 1000),
+                    }
+                },
+                'session_id': session_id,
+                'memory': {'used': memory_used, 'filled_fields': memory_fields},
+            }
+            # Update session memory after responding
+            try:
+                session['last_supplier_data'] = enriched_supplier_data
+                if route_metadata:
+                    session['last_route_metadata'] = route_metadata
+                session['last_prediction'] = prediction_result
+                # Append brief history
+                sess_hist = session.get('history', [])
+                sess_hist.append({'type': 'user', 'text': message})
+                sess_hist.append({'type': 'assistant', 'summary': minimal.get('reply')})
+                session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
+                _save_session_to_disk(session_id, session)
+            except Exception:
+                pass
+            return jsonify(minimal)
 
         enhanced = generate_enhanced_response(
             enriched_supplier_data,
@@ -1153,6 +1607,32 @@ def chat_analyze():
         )
         if isinstance(enhanced, dict):
             enhanced.setdefault('success', True)
+            # Attach timing for observability
+            enhanced['latency_ms'] = int((time.perf_counter() - t0) * 1000)
+            enhanced['applied_think_ms'] = applied_think_ms
+            enhanced['thinking'] = {
+                'stages': {
+                    'extract_ms': int((t_extract_end - t0) * 1000),
+                    'predict_ms': int((t_predict_end - t_extract_end) * 1000),
+                    'tailor_ms': int((time.perf_counter() - t_predict_end) * 1000),
+                }
+            }
+            enhanced['session_id'] = session_id
+            enhanced['memory'] = {'used': memory_used, 'filled_fields': memory_fields}
+        # Update session memory after responding
+        try:
+            session['last_supplier_data'] = enriched_supplier_data
+            if route_metadata:
+                session['last_route_metadata'] = route_metadata
+            session['last_prediction'] = prediction_result
+            sess_hist = session.get('history', [])
+            sess_hist.append({'type': 'user', 'text': message})
+            if isinstance(enhanced, dict):
+                sess_hist.append({'type': 'assistant', 'summary': enhanced.get('reply')})
+            session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
+            _save_session_to_disk(session_id, session)
+        except Exception:
+            pass
         return jsonify(enhanced)
     except Exception as e:
         logger.error(f"Chat endpoint error: {e}")
@@ -1167,6 +1647,19 @@ def health_check():
         'predictor_ready': predictor is not None,
         'message': 'Supply Chain Risk Prediction API is running'
     })
+
+@app.route('/api/session/summary', methods=['POST'])
+def session_summary():
+    try:
+        data = request.get_json() or {}
+        session_id = data.get('session_id')
+        if not session_id:
+            return jsonify({'success': False, 'error': 'session_id required'}), 400
+        sess = _get_session(session_id)
+        return jsonify({'success': True, 'session_id': session_id, 'summary': summarize_session(sess)})
+    except Exception as e:
+        logger.error(f"Session summary error: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/predict', methods=['POST'])
 def predict_risk():
@@ -1369,4 +1862,5 @@ if __name__ == '__main__':
         logger.warning("Prediction system not initialized. Starting server with limited endpoints (e.g., dataset download, health).")
     logger.info("API will be available at http://localhost:5000")
     logger.info("Health check: http://localhost:5000/api/health")
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    debug_env = os.getenv('FLASK_DEBUG', '0') == '1'
+    app.run(debug=debug_env, host='0.0.0.0', port=5000, threaded=True)

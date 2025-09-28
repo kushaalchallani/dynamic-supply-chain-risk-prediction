@@ -9,13 +9,17 @@ const CHAT_CONFIG = {
     MAX_MESSAGE_LENGTH: 1000,
     TYPING_DELAY: 2000,
     AUTO_SCROLL_DELAY: 100,
-    VOICE_TIMEOUT: 30000
+    VOICE_TIMEOUT: 30000,
+    THINK_MS_DEFAULT: 10000,
+    REMEMBER_DEFAULT: true,
+    FAST_MODE_DEFAULT: true
 };
 
 // API Endpoints
 const CHAT_ENDPOINTS = {
     chat: `${CHAT_CONFIG.API_BASE_URL}/api/chat`,
-    health: `${CHAT_CONFIG.API_BASE_URL}/api/health`
+    health: `${CHAT_CONFIG.API_BASE_URL}/api/health`,
+    sessionSummary: `${CHAT_CONFIG.API_BASE_URL}/api/session/summary`
 };
 
 // Global State
@@ -23,6 +27,7 @@ let isProcessing = false;
 let isRecording = false;
 let recognition = null;
 let messageHistory = [];
+let sessionId = null;
 
 // DOM Elements
 const chatMessages = document.getElementById('chatMessages');
@@ -75,6 +80,21 @@ function initializeChatbot() {
     // Set initial state
     updateSendButton();
     scrollToBottom();
+
+    // Restore or create a session id
+    try {
+        const stored = localStorage.getItem('riskChatSessionId');
+        if (stored) {
+            sessionId = stored;
+        } else {
+            sessionId = generateUUID();
+            localStorage.setItem('riskChatSessionId', sessionId);
+        }
+        console.log('🧠 Using session:', sessionId);
+    } catch (e) {
+        // Fallback: ephemeral session
+        sessionId = generateUUID();
+    }
     
     // Focus on input
     setTimeout(() => {
@@ -128,6 +148,14 @@ function setupEventListeners() {
             updateCharCounter();
             updateSendButton();
             messageInput.focus();
+            // Auto-send on click for smoother UX
+            if (!isProcessing && messageInput.value.trim()) {
+                messageForm.dispatchEvent(new Event('submit'));
+                // Clear immediately so the text doesn't linger
+                messageInput.value = '';
+                updateCharCounter();
+                updateSendButton();
+            }
         });
     });
     
@@ -140,6 +168,13 @@ function setupEventListeners() {
             updateSendButton();
             hideSuggestions();
             messageInput.focus();
+            // Auto-send on click
+            if (!isProcessing && messageInput.value.trim()) {
+                messageForm.dispatchEvent(new Event('submit'));
+                messageInput.value = '';
+                updateCharCounter();
+                updateSendButton();
+            }
         }
     });
     
@@ -230,6 +265,11 @@ async function processMessage(message) {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 30000); // 30 second timeout
         
+        // Ensure we have a session id
+        if (!sessionId) {
+            sessionId = generateUUID();
+        }
+
         const response = await fetch(CHAT_ENDPOINTS.chat, {
             method: 'POST',
             headers: {
@@ -237,6 +277,10 @@ async function processMessage(message) {
             },
             body: JSON.stringify({
                 message: message,
+                session_id: sessionId,
+                remember: CHAT_CONFIG.REMEMBER_DEFAULT,
+                think_ms: CHAT_CONFIG.THINK_MS_DEFAULT,
+                fast: CHAT_CONFIG.FAST_MODE_DEFAULT,
                 // Send a compact recent history window for context (last 6 turns)
                 history: messageHistory.slice(-6).map(h => ({
                     type: h.type,
@@ -265,6 +309,11 @@ async function processMessage(message) {
         hideTyping();
         
         if (result.success) {
+            // Persist/refresh session id if provided
+            if (result.session_id) {
+                sessionId = result.session_id;
+                try { localStorage.setItem('riskChatSessionId', sessionId); } catch (e) {}
+            }
             // Add AI response to chat
             addAIResponse(result);
             
@@ -339,9 +388,15 @@ function addAIResponse(response) {
     messageDiv.className = 'message assistant';
     
     try {
-        // Normalize backend response to the structure the UI expects
-        const normalized = normalizeAIResponse(response);
-        const content = generateAIResponseHTML(normalized, response);
+        // Handle fast vs full responses
+        let content = '';
+        if (response && response.fast) {
+            content = generateFastResponseHTML(response);
+        } else {
+            // Normalize backend response to the structure the UI expects
+            const normalized = normalizeAIResponse(response);
+            content = generateAIResponseHTML(normalized, response);
+        }
     
         messageDiv.innerHTML = `
             <div class="message-avatar">
@@ -351,18 +406,48 @@ function addAIResponse(response) {
                 ${content}
             </div>
         `;
+        // Bind example buttons within this message only (avoid global double-handling)
+        bindExampleButtonsWithin(messageDiv);
     } catch (err) {
         console.error('Error rendering AI response:', err, response);
-        messageDiv.innerHTML = `
-            <div class="message-avatar">
-                <i class="fas fa-robot"></i>
-            </div>
-            <div class="message-content">
-                <div class="message-text" style="border-left: 4px solid var(--danger-color); background: rgba(239, 68, 68, 0.05);">
-                    <p><i class="fas fa-exclamation-triangle" style="color: var(--danger-color);"></i> <strong>Sorry, I couldn't format the analysis.</strong></p>
-                    <p>Please try again or rephrase your query.</p>
+        // Safe fallback: try minimal fast rendering if available
+        try {
+            let fallbackHtml = '';
+            if (response && response.fast) {
+                fallbackHtml = generateFastResponseHTML(response);
+            } else {
+                // Minimal card with risk score/category if present
+                const pred = response?.prediction || {};
+                const score = typeof pred.risk_score === 'number' ? Math.round(pred.risk_score * 100) / 100 : null;
+                const cat = pred.risk_category || response?.risk_assessment?.category || '—';
+                const reply = response?.reply || response?.conversational_summary || '';
+                fallbackHtml = `
+                    <div class="risk-analysis-response">
+                        ${reply ? `<div class="message-text" style="border-left: 4px solid var(--primary-color); background: rgba(59,130,246,0.06); margin-bottom: 1rem;">${escapeHtml(String(reply))}</div>` : ''}
+                        <div class="response-header">
+                            <div class="supplier-info"><h3><i class="fas fa-shield-alt"></i> Quick Snapshot</h3></div>
+                            <div class="risk-badge">${escapeHtml(String(cat))} ${score !== null ? '• ' + score + '/100' : ''}</div>
+                        </div>
+                    </div>`;
+            }
+            messageDiv.innerHTML = `
+                <div class="message-avatar">
+                    <i class="fas fa-robot"></i>
                 </div>
-            </div>`;
+                <div class="message-content">${fallbackHtml}</div>`;
+        } catch (e2) {
+            // Last-resort generic error card
+            messageDiv.innerHTML = `
+                <div class="message-avatar">
+                    <i class="fas fa-robot"></i>
+                </div>
+                <div class="message-content">
+                    <div class="message-text" style="border-left: 4px solid var(--danger-color); background: rgba(239, 68, 68, 0.05);">
+                        <p><i class="fas fa-exclamation-triangle" style="color: var(--danger-color);"></i> <strong>Sorry, I couldn't format the analysis.</strong></p>
+                        <p>Please try again or rephrase your query.</p>
+                    </div>
+                </div>`;
+        }
     }
     
     chatMessages.appendChild(messageDiv);
@@ -378,18 +463,21 @@ function normalizeAIResponse(resp) {
         if (resp && resp.supplier_info && resp.risk_assessment) {
             return resp;
         }
+        // Handle fast/minimal payloads
+        const pred = resp?.prediction || {};
+        const extracted = resp?.extracted || {};
         // Legacy/alternate format fallback
         const supplierInfo = {
-            name: resp?.supplier_name || 'Unknown Company',
-            id: resp?.supplier_id || 'SUP_0000',
-            location: resp?.country || 'Unknown',
+            name: resp?.supplier_name || extracted?.supplier_name || 'Unknown Company',
+            id: resp?.supplier_id || extracted?.supplier_id || 'SUP_0000',
+            location: resp?.country || extracted?.country || 'Unknown',
             tier: (resp?.supplier_tier || 'Tier_2').toString().replace('_', ' ')
         };
         const riskAssessment = {
-            score: Math.round((resp?.risk_score ?? 50) * 100) / 100,
-            category: resp?.risk_category || 'Medium',
+            score: Math.round(((resp?.risk_score ?? pred?.risk_score ?? 50)) * 100) / 100,
+            category: resp?.risk_category || pred?.risk_category || 'Medium',
             level_description: resp?.level_description || 'Automatically generated assessment',
-            key_factors: resp?.key_risk_factors || resp?.risk_factors || [],
+            key_factors: resp?.key_risk_factors || resp?.risk_factors || pred?.key_risk_factors || [],
             confidence: resp?.confidence || 'Medium'
         };
         const timelineVal = resp?.timeline;
@@ -435,9 +523,9 @@ function normalizeAIResponse(resp) {
  */
 function generateAIResponseHTML(response, raw = {}) {
     const riskLevel = response.risk_assessment.category.toLowerCase();
-    const convo = raw.conversational_summary;
+    const convo = raw.conversational_summary || raw.reply;
     const followUps = raw.follow_up_questions || [];
-    
+
     return `
         <div class="risk-analysis-response">
             ${convo ? `
@@ -483,16 +571,21 @@ function generateAIResponseHTML(response, raw = {}) {
                         <h4 class="section-title">
                             <i class="fas fa-tasks"></i> Action Plan
                         </h4>
-                        ${response.action_plan.map(action => `
+                        ${response.action_plan.map(action => {
+                            const pr = (action && action.priority) ? String(action.priority) : 'Medium';
+                            const act = (action && action.action) ? String(action.action) : 'Action';
+                            const owner = (action && action.owner) ? String(action.owner) : 'Unassigned';
+                            const effort = (action && (action.estimated_effort || action.timeline)) ? String(action.estimated_effort || action.timeline) : 'N/A';
+                            return `
                             <div class="action-item">
-                                <div class="action-priority ${action.priority.toLowerCase()}">${action.priority}</div>
-                                <div class="action-description"><strong>${action.action}</strong></div>
+                                <div class="action-priority ${pr.toLowerCase()}">${escapeHtml(pr)}</div>
+                                <div class="action-description"><strong>${escapeHtml(act)}</strong></div>
                                 <div class="action-details">
-                                    <span><strong>Owner:</strong> ${action.owner}</span> | 
-                                    <span><strong>Effort:</strong> ${action.estimated_effort}</span>
+                                    <span><strong>Owner:</strong> ${escapeHtml(owner)}</span> | 
+                                    <span><strong>Effort:</strong> ${escapeHtml(effort)}</span>
                                 </div>
                             </div>
-                        `).join('')}
+                        `; }).join('')}
                     </div>
                 ` : ''}
                 
@@ -502,9 +595,9 @@ function generateAIResponseHTML(response, raw = {}) {
                         <i class="fas fa-clock"></i> Implementation Timeline
                     </h4>
                     <div class="timeline-grid">
-                        ${Object.entries(response.timeline).map(([phase, description]) => `
+                        ${Object.entries((response && response.timeline && typeof response.timeline === 'object') ? response.timeline : {}).map(([phase, description]) => `
                             <div class="timeline-card">
-                                <div class="timeline-phase">${phase.replace('_', ' ').toUpperCase()}</div>
+                                <div class="timeline-phase">${escapeHtml(String(phase)).replace('_', ' ').toUpperCase()}</div>
                                 <div class="timeline-description">${escapeHtml(String(description))}</div>
                             </div>
                         `).join('')}
@@ -522,10 +615,11 @@ function generateAIResponseHTML(response, raw = {}) {
                                 if (typeof rec === 'string') {
                                     return `<div class=\"recommendation-card\">${escapeHtml(rec)}</div>`;
                                 }
-                                const category = rec.category ? `<span class=\"rec-category\">${escapeHtml(rec.category)}</span>` : '';
-                                const impact = rec.impact ? `<span class=\"rec-impact\" data-impact=\"${escapeHtml(rec.impact.toLowerCase())}\">${escapeHtml(rec.impact)}</span>` : '';
-                                const title = rec.recommendation ? `<div class=\"rec-title\">${escapeHtml(rec.recommendation)}</div>` : '';
-                                const details = rec.details ? `<div class=\"rec-details\">${escapeHtml(rec.details)}</div>` : '';
+                                const category = rec && rec.category ? `<span class=\"rec-category\">${escapeHtml(String(rec.category))}</span>` : '';
+                                const impactRaw = rec && rec.impact ? String(rec.impact) : '';
+                                const impact = impactRaw ? `<span class=\"rec-impact\" data-impact=\"${escapeHtml(impactRaw.toLowerCase())}\">${escapeHtml(impactRaw)}</span>` : '';
+                                const title = rec && rec.recommendation ? `<div class=\"rec-title\">${escapeHtml(String(rec.recommendation))}</div>` : '';
+                                const details = rec && rec.details ? `<div class=\"rec-details\">${escapeHtml(String(rec.details))}</div>` : '';
                                 return `
                                     <div class=\"recommendation-card\">
                                         <div class=\"rec-meta\">${category}${impact}</div>
@@ -545,7 +639,7 @@ function generateAIResponseHTML(response, raw = {}) {
                             <i class="fas fa-forward"></i> Immediate Next Steps
                         </h4>
                         <ul>
-                            ${response.next_steps.map(step => `<li>${step}</li>`).join('')}
+                            ${response.next_steps.map(step => `<li>${escapeHtml(String(step))}</li>`).join('')}
                         </ul>
                     </div>
                 ` : ''}
@@ -588,6 +682,89 @@ function generateAIResponseHTML(response, raw = {}) {
             <div class="response-footer" style="text-align: center; margin-top: 2rem; padding-top: 1rem; border-top: 1px solid #e5e7eb; font-size: 0.875rem; color: #6b7280;">
                 <p><i class="fas fa-brain"></i> Analysis completed at ${new Date().toLocaleString()}</p>
                 <p>Confidence Level: ${response.risk_assessment.confidence}</p>
+            </div>
+        </div>
+    `;
+}
+
+/**
+ * Generate HTML for fast/minimal responses (top-level scope)
+ */
+function generateFastResponseHTML(raw) {
+    const pred = raw.prediction || {};
+    const score = Math.round((pred.risk_score ?? 0) * 100) / 100;
+    const category = (pred.risk_category || 'Medium');
+    const riskLevel = category.toLowerCase();
+    const reply = raw.reply ? escapeHtml(raw.reply) : '';
+    const appliedThink = typeof raw.applied_think_ms === 'number' ? `${raw.applied_think_ms} ms` : '—';
+    const previewPlan = (raw.preview?.action_plan || []).slice(0, 3);
+    const previewTimeline = raw.preview?.timeline || {};
+
+    const planHtml = previewPlan.length ? `
+        <div class="response-section">
+            <h4 class="section-title"><i class="fas fa-tasks"></i> Top Actions (preview)</h4>
+            ${previewPlan.map(a => `
+                <div class="action-item">
+                    <div class="action-priority ${escapeHtml(String(a.priority || 'Medium')).toLowerCase()}">${escapeHtml(String(a.priority || 'Medium'))}</div>
+                    <div class="action-description"><strong>${escapeHtml(String(a.action || 'Action'))}</strong></div>
+                    <div class="action-details">
+                        <span><strong>Timeline:</strong> ${escapeHtml(String(a.timeline || 'N/A'))}</span>
+                    </div>
+                </div>
+            `).join('')}
+        </div>` : '';
+
+    const timelineHtml = Object.keys(previewTimeline).length ? `
+        <div class="response-section">
+            <h4 class="section-title"><i class="fas fa-clock"></i> Timeline (preview)</h4>
+            <div class="timeline-grid">
+                ${Object.entries(previewTimeline).map(([phase, description]) => `
+                    <div class="timeline-card">
+                        <div class="timeline-phase">${escapeHtml(String(phase)).replace('_', ' ').toUpperCase()}</div>
+                        <div class="timeline-description">${escapeHtml(String(description))}</div>
+                    </div>
+                `).join('')}
+            </div>
+        </div>` : '';
+
+    // Button to request full analysis (use distinct class to avoid example binding)
+    const fullBtn = `<button class="full-btn" data-full="1" style="margin-top: 0.75rem;">Show full analysis</button>`;
+
+    // Attach delegated handler: clicking this button will resend the last message with fast=false
+    setTimeout(() => {
+        document.querySelectorAll('button[data-full="1"]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const lastUser = [...messageHistory].reverse().find(m => m.type === 'user');
+                if (lastUser) {
+                    // Send again with fast=false
+                    sendFullAnalysis(lastUser.message);
+                }
+            });
+        });
+    }, 0);
+
+    return `
+        <div class="risk-analysis-response">
+            ${reply ? `
+            <div class="message-text" style="border-left: 4px solid var(--primary-color); background: rgba(59,130,246,0.06); margin-bottom: 1rem;">
+                ${reply}
+            </div>` : ''}
+            <div class="response-header">
+                <div class="supplier-info">
+                    <h3><i class="fas fa-shield-alt"></i> Quick Risk Snapshot</h3>
+                </div>
+                <div class="risk-badge ${riskLevel}">${escapeHtml(category)} Risk</div>
+            </div>
+            <div class="risk-score-section">
+                <div class="risk-score-display ${riskLevel}">${score}/100</div>
+                <p class="risk-description">Fast pass completed • Think time: ${appliedThink}</p>
+            </div>
+            <div class="response-sections">
+                ${planHtml}
+                ${timelineHtml}
+            </div>
+            <div class="response-footer" style="text-align:center; margin-top:1rem;">
+                ${fullBtn}
             </div>
         </div>
     `;
@@ -958,4 +1135,87 @@ if (typeof module !== 'undefined' && module.exports) {
         escapeHtml,
         updateCharCounter
     };
+}
+
+// Helpers
+function generateUUID() {
+    if (window.crypto && window.crypto.randomUUID) {
+        return window.crypto.randomUUID();
+    }
+    // RFC4122 v4 fallback
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+        const r = Math.random() * 16 | 0, v = c === 'x' ? r : (r & 0x3 | 0x8);
+        return v.toString(16);
+    });
+}
+
+async function sendFullAnalysis(originalMessage) {
+    if (isProcessing) return;
+    try {
+        isProcessing = true;
+        showTyping();
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 30000);
+        const response = await fetch(CHAT_ENDPOINTS.chat, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                message: originalMessage,
+                session_id: sessionId || generateUUID(),
+                remember: CHAT_CONFIG.REMEMBER_DEFAULT,
+                think_ms: CHAT_CONFIG.THINK_MS_DEFAULT,
+                fast: false,
+                history: messageHistory.slice(-6).map(h => ({ type: h.type, message: h.message, response_summary: h.response?.conversational_summary }))
+            }),
+            signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        hideTyping();
+        if (!response.ok) {
+            const t = await response.text();
+            throw new Error(t || 'Failed');
+        }
+        const result = await response.json();
+        if (result.success) {
+            if (result.session_id) {
+                sessionId = result.session_id;
+                try { localStorage.setItem('riskChatSessionId', sessionId); } catch (e) {}
+            }
+            addAIResponse(result);
+            messageHistory.push({ type: 'assistant', response: result, timestamp: new Date().toISOString() });
+        } else {
+            addErrorMessage(result.error, result.suggestions);
+        }
+    } catch (e) {
+        console.error('Full analysis request failed:', e);
+        showErrorMessage('Failed to fetch full analysis.');
+    } finally {
+        isProcessing = false;
+        updateSendButton();
+    }
+}
+
+// Bind example buttons inside a specific message container to avoid double-binding
+function bindExampleButtonsWithin(container) {
+    if (!container) return;
+    const btns = container.querySelectorAll('.example-btn');
+    btns.forEach(btn => {
+        // Ensure we don't attach multiple times
+        if (btn.dataset.bound === '1') return;
+        btn.dataset.bound = '1';
+        btn.addEventListener('click', () => {
+            const text = btn.textContent.replace(/"/g, '').trim();
+            messageInput.value = text;
+            updateCharCounter();
+            updateSendButton();
+            messageInput.focus();
+            if (!isProcessing && messageInput.value.trim()) {
+                // Submit and immediately clear the input so it doesn't linger
+                messageForm.dispatchEvent(new Event('submit'));
+                messageInput.value = '';
+                updateCharCounter();
+                updateSendButton();
+            }
+        });
+    });
 }
