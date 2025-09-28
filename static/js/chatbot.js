@@ -42,6 +42,7 @@ const typingIndicator = document.getElementById('typingIndicator');
 const voiceRecording = document.getElementById('voiceRecording');
 const stopRecording = document.getElementById('stopRecording');
 const chatStatus = document.getElementById('chatStatus');
+const typingLabelEl = document.querySelector('#typingIndicator .typing-label span');
 
 // Modal Elements
 const suggestionsPanel = document.getElementById('suggestionsPanel');
@@ -230,7 +231,8 @@ async function handleMessageSubmit(event) {
         // Clear input
         messageInput.value = '';
         updateCharCounter();
-        updateSendButton();
+        updateSendButton(); // keeps disabled; add visual spinner
+        sendBtn.classList.add('loading');
         
         // Process message
         await processMessage(message);
@@ -249,6 +251,7 @@ async function processMessage(message) {
     
     try {
         // Show typing indicator
+        setTypingLabel('Analyzing…');
         showTyping();
         
         // Add to message history
@@ -270,6 +273,8 @@ async function processMessage(message) {
             sessionId = generateUUID();
         }
 
+        // If fast mode and live requested, reflect that
+        setTypingLabel('Fast analysis…');
         const response = await fetch(CHAT_ENDPOINTS.chat, {
             method: 'POST',
             headers: {
@@ -281,6 +286,7 @@ async function processMessage(message) {
                 remember: CHAT_CONFIG.REMEMBER_DEFAULT,
                 think_ms: CHAT_CONFIG.THINK_MS_DEFAULT,
                 fast: CHAT_CONFIG.FAST_MODE_DEFAULT,
+                use_live: true,
                 // Send a compact recent history window for context (last 6 turns)
                 history: messageHistory.slice(-6).map(h => ({
                     type: h.type,
@@ -303,10 +309,13 @@ async function processMessage(message) {
         }
         
         const result = await response.json();
+        if (result && result.fast && result.live_used) {
+            setTypingLabel('Fetching live data…');
+        }
         console.log('📥 Received AI response:', result);
         
-        // Hide typing indicator
-        hideTyping();
+    // Hide typing indicator
+    hideTyping();
         
         if (result.success) {
             // Persist/refresh session id if provided
@@ -355,6 +364,7 @@ async function processMessage(message) {
         isProcessing = false;
         updateSendButton();
         messageInput.focus();
+        sendBtn.classList.remove('loading');
     }
 }
 
@@ -859,6 +869,16 @@ function hideTyping() {
     }
 }
 
+function setTypingLabel(text) {
+    try {
+        if (typingLabelEl && typeof text === 'string') {
+            typingLabelEl.textContent = text;
+        }
+    } catch (e) {
+        // no-op if label not present
+    }
+}
+
 /**
  * Input handling functions
  */
@@ -900,6 +920,11 @@ function updateSendButton() {
     const withinLimit = messageInput.value.length <= CHAT_CONFIG.MAX_MESSAGE_LENGTH;
     
     sendBtn.disabled = !hasText || !withinLimit || isProcessing;
+    if (isProcessing) {
+        sendBtn.classList.add('loading');
+    } else {
+        sendBtn.classList.remove('loading');
+    }
 }
 
 function autoResize() {
@@ -1190,6 +1215,7 @@ async function sendFullAnalysis(originalMessage, anchorFp) {
     if (isProcessing) return;
     try {
         isProcessing = true;
+        setTypingLabel('Deep analysis…');
         showTyping();
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 30000);
@@ -1199,6 +1225,7 @@ async function sendFullAnalysis(originalMessage, anchorFp) {
             remember: CHAT_CONFIG.REMEMBER_DEFAULT,
             think_ms: CHAT_CONFIG.THINK_MS_DEFAULT,
             fast: false,
+            use_live: true,
             history: messageHistory.slice(-6).map(h => ({ type: h.type, message: h.message, response_summary: h.response?.conversational_summary }))
         };
         if (anchorFp) {
@@ -1211,12 +1238,17 @@ async function sendFullAnalysis(originalMessage, anchorFp) {
             signal: controller.signal
         });
         clearTimeout(timeoutId);
-        hideTyping();
+    hideTyping();
         if (!response.ok) {
             const t = await response.text();
             throw new Error(t || 'Failed');
         }
         const result = await response.json();
+        if (result && result.used_anchor_fp) {
+            setTypingLabel('Stabilizing from fast pass…');
+        } else if (result && result.live_used) {
+            setTypingLabel('Fetching live data…');
+        }
         if (result.success) {
             if (result.session_id) {
                 sessionId = result.session_id;
@@ -1233,6 +1265,7 @@ async function sendFullAnalysis(originalMessage, anchorFp) {
     } finally {
         isProcessing = false;
         updateSendButton();
+        sendBtn.classList.remove('loading');
     }
 }
 
@@ -1275,3 +1308,5 @@ function generateSmallTalkHTML(raw) {
         </div>
     `;
 }
+
+// (Typing indicator is used to convey "working" as a bot reply.)

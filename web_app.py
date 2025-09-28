@@ -326,9 +326,10 @@ except Exception:
 
 # Optional realtime signals
 try:
-    from data.realtime_signals import compute_realtime_features
+    from data.realtime_signals import compute_realtime_features, RealtimeConfig
 except Exception:
     compute_realtime_features = None
+    RealtimeConfig = None
 
 # Basic pages
 @app.route('/', endpoint='index')
@@ -1561,7 +1562,10 @@ def chat_analyze():
                     name_only = re.sub(r"\s+(from|in)\s+.*$", "", target, flags=re.IGNORECASE).strip()
                     # Supplier exact or partial match (case-insensitive)
                     for k in list(ctx.get('suppliers', {}).keys()):
-                        if k.lower() == target.lower() or k.lower() == name_only.lower() or k.lower() in target.lower():
+                        kl = k.lower()
+                        tl = target.lower()
+                        nl = name_only.lower()
+                        if kl == tl or kl == nl or (kl in tl) or (nl in kl):
                             chosen = {'type': 'supplier', 'key': k}
                             break
                 if not chosen and target:
@@ -1573,6 +1577,37 @@ def chat_analyze():
                         key = t2
                         if key in ctx.get('routes', {}):
                             chosen = {'type': 'route', 'key': key}
+                        else:
+                            # Try extractor-based normalization for route targets
+                            try:
+                                if extract_supplier_or_route is not None:
+                                    ex = extract_supplier_or_route(target)
+                                else:
+                                    ex = extract_supplier_info(target) or {}
+                            except Exception:
+                                ex = {}
+                            try:
+                                if isinstance(ex, dict) and ex.get('analysis_type') == 'route_risk_analysis':
+                                    meta = ex.get('route_metadata') or {}
+                                    o = (meta.get('origin') or '').strip()
+                                    d = (meta.get('destination') or '').strip()
+                                    if o and d:
+                                        rkey = f"{o}->{d}"
+                                        if rkey in ctx.get('routes', {}):
+                                            chosen = {'type': 'route', 'key': rkey}
+                                # Fuzzy fallback: match both endpoints partially against saved keys
+                                if not chosen and isinstance(ctx.get('routes'), dict):
+                                    tl = t2.lower()
+                                    parts = [p.strip() for p in t2.lower().split('->')]
+                                    o_tok = parts[0] if len(parts) > 0 else ''
+                                    d_tok = parts[1] if len(parts) > 1 else ''
+                                    for rk in ctx['routes'].keys():
+                                        rkl = rk.lower()
+                                        if (o_tok and o_tok in rkl) and (d_tok and d_tok in rkl):
+                                            chosen = {'type': 'route', 'key': rk}
+                                            break
+                            except Exception:
+                                pass
                 if chosen:
                     session['current_context'] = chosen
                     _save_session_to_disk(session_id, session)
@@ -1854,18 +1889,30 @@ def chat_analyze():
             enable_rt = os.getenv('REALTIME_ENABLE', '0') == '1'
         except Exception:
             enable_rt = False
+        # Per-request override to turn live calls on when enabled globally
+        use_live = bool(data.get('use_live', False))
+        # Global force-all (apply realtime on fast + full, and ignore anchor for live runs)
+        force_live_all = (os.getenv('REALTIME_FORCE_ALL', '0') == '1') or bool(data.get('force_live_all', False))
 
         enriched_supplier_data = dict(supplier_data)
         # Anchor fingerprint from fast response to keep full analysis consistent
         anchor_fp = data.get('anchor_fp')
-        if (not fast) and enable_rt and compute_realtime_features is not None and not anchor_fp:
+        # If live enrichment requested/forced, bypass anchor to allow fresh data
+        if enable_rt and (use_live or force_live_all):
+            anchor_fp = None
+        if enable_rt and compute_realtime_features is not None and ((use_live or force_live_all) or ((not fast) and not anchor_fp)):
             try:
                 origin = None
                 destination = None
                 if analysis_type == 'route_risk_analysis' and route_metadata:
                     origin = route_metadata.get('origin')
                     destination = route_metadata.get('destination')
-                rt_adj = compute_realtime_features(supplier_data.get('country', ''), origin, destination)
+                cfg = None
+                if use_live and RealtimeConfig is not None:
+                    # Only allow live calls if env REALTIME_ENABLE_LIVE=1
+                    live_flag = (os.getenv('REALTIME_ENABLE_LIVE', '0') == '1')
+                    cfg = RealtimeConfig(enable_live_calls=live_flag)
+                rt_adj = compute_realtime_features(supplier_data.get('country', ''), origin, destination, cfg)
                 # Apply small additive adjustments to numeric features
                 for k in ('geopolitical_risk', 'weather_impact_score', 'price_volatility', 'lead_time_days'):
                     if k in enriched_supplier_data and k in rt_adj:
