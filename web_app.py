@@ -141,6 +141,9 @@ SMALL_TALK_PATTERNS = [
     (re.compile(r"\b(thanks|thank\s*you|ty)\b", re.IGNORECASE), 'thanks'),
     (re.compile(r"\b(bye|goodbye|see\s*ya|see\s*you)\b", re.IGNORECASE), 'goodbye'),
     (re.compile(r"\b(repeat|again|same\s*(report|analysis|one))\b", re.IGNORECASE), 'repeat'),
+    (re.compile(r"^\s*switch\s+to\s+(.+)$", re.IGNORECASE), 'switch'),
+    (re.compile(r"^\s*(show|list)\s+contexts\b", re.IGNORECASE), 'show_contexts'),
+    (re.compile(r"\b(summary|summarize|recap|tl;dr|give\s+summary)\b", re.IGNORECASE), 'summary'),
 ]
 
 def detect_small_talk(message: str) -> Optional[Dict[str, str]]:
@@ -154,6 +157,11 @@ def detect_small_talk(message: str) -> Optional[Dict[str, str]]:
 
     words = base.split()
     word_count = len(words)
+
+    # First, detect explicit command-like intents regardless of analysis keywords
+    for rx, intent in SMALL_TALK_PATTERNS:
+        if intent in ('repeat', 'switch', 'show_contexts', 'summary') and rx.search(collapsed):
+            return {'intent': intent}
 
     # Helper to avoid small-talk if the message clearly requests analysis
     if re.search(r'(analy[sz]e|evaluate|assessment|risk|route|from\s+.+\s+to\s+|supplier|shipping)', msg, re.IGNORECASE):
@@ -171,11 +179,26 @@ def detect_small_talk(message: str) -> Optional[Dict[str, str]]:
         if re.match(r'^h(i+|e+y+|ello+)$', collapsed, re.IGNORECASE):
             return {'intent': 'greeting'}
 
-    # For longer messages, only treat explicit help/thanks/goodbye as small talk
+    # For longer messages, treat explicit command-like intents as small talk too
     for rx, intent in SMALL_TALK_PATTERNS:
-        if intent in ('help', 'thanks', 'goodbye') and rx.search(collapsed):
+        if intent in ('help', 'thanks', 'goodbye', 'repeat', 'switch', 'show_contexts', 'summary') and rx.search(collapsed):
             return {'intent': intent}
     return None
+
+# Heuristic: detect follow-up style messages where reusing prior context makes sense
+FOLLOWUP_PATTERN = re.compile(
+    r"\b(again|same|previous|earlier|more|continue|further|next\s*steps|details|what\s*else|summary|recap|repeat|it|them|that|this)\b",
+    re.IGNORECASE,
+)
+
+def is_followup_like(message: str) -> bool:
+    msg = (message or '').strip()
+    if not msg:
+        return False
+    # If message explicitly asks for a new analysis, don't treat as follow-up
+    if re.search(r'(analy[sz]e|evaluate|assessment|risk|route|from\s+.+\s+to\s+|supplier|shipping)', msg, re.IGNORECASE):
+        return False
+    return bool(FOLLOWUP_PATTERN.search(msg))
 
 # Small helper to fingerprint supplier data for caching
 def _fingerprint_payload(payload: dict) -> str:
@@ -236,7 +259,14 @@ def _get_session(session_id: str) -> Dict[str, Any]:
             'last_request_message': None,
             'last_fast_fp': None,
             'last_fast_prediction': None,
-            'predictions_by_message': {}
+            'predictions_by_message': {},
+            'last_analysis_type': None,
+            # Multi-context registry
+            'contexts': {
+                'suppliers': {},  # name -> { data, last_prediction, last_fp, updated_at }
+                'routes': {}      # "origin->destination" -> { metadata, last_prediction, last_fp, updated_at }
+            },
+            'current_context': None,  # { type: 'supplier'|'route', key: str }
         }
         SESSION_STORE[session_id] = sess
     return sess
@@ -1466,57 +1496,242 @@ def chat_analyze():
 
         # Small-talk short-circuit
         st = detect_small_talk(message)
-        if st and st.get('intent') == 'repeat':
-            # If user asks to repeat, return the last analysis deterministically from session
-            last_data = session.get('last_supplier_data')
-            last_pred = session.get('last_prediction')
-            if last_data and last_pred:
-                # Optional small "thinking"
-                if applied_think_ms > 0:
-                    try:
-                        time.sleep(min(600, applied_think_ms) / 1000.0)
-                    except Exception:
-                        pass
-                enhanced = generate_enhanced_response(
-                    last_data,
-                    last_pred,
-                    message,
-                    route_metadata=session.get('last_route_metadata'),
-                    analysis_type='supplier_analysis',
-                    extracted_info=None,
-                    turn_index=len(session.get('history', [])),
-                )
-                if isinstance(enhanced, dict):
-                    enhanced.setdefault('success', True)
-                    enhanced['replayed_previous'] = True
-                    enhanced['applied_think_ms'] = applied_think_ms
-                    enhanced['latency_ms'] = int((time.perf_counter() - t0) * 1000)
-                    enhanced['session_id'] = session_id
-                try:
-                    # Append brief history
-                    sess_hist = session.get('history', [])
-                    sess_hist.append({'type': 'user', 'text': message})
-                    sess_hist.append({'type': 'assistant', 'summary': enhanced.get('reply') if isinstance(enhanced, dict) else 'replayed'})
-                    session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
-                    _save_session_to_disk(session_id, session)
-                except Exception:
-                    pass
-                return jsonify(enhanced)
-            # No previous context
-            suggestions = [
-                'Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs',
-                'Route Mumbai to Singapore, monsoon season concerns',
-            ]
-            return jsonify({'success': True, 'small_talk': True, 'intent': 'repeat', 'reply': 'I don\'t have a previous analysis in this session. Try one of these to get started:', 'suggestions': suggestions, 'session_id': session_id})
-
         if st:
+            intent = st.get('intent')
             # Optional small "thinking"
             if applied_think_ms > 0:
                 try:
                     time.sleep(min(600, applied_think_ms) / 1000.0)  # cap to 600ms for snappy UX
                 except Exception:
                     pass
-            intent = st.get('intent')
+
+            # Handle 'repeat' intent: replay last analysis if available
+            if intent == 'repeat':
+                last_data = session.get('last_supplier_data')
+                last_pred = session.get('last_prediction')
+                if last_data and last_pred:
+                    enhanced = generate_enhanced_response(
+                        last_data,
+                        last_pred,
+                        message,
+                        route_metadata=session.get('last_route_metadata'),
+                        analysis_type='supplier_analysis',
+                        extracted_info=None,
+                        turn_index=len(session.get('history', [])),
+                    )
+                    if isinstance(enhanced, dict):
+                        enhanced.setdefault('success', True)
+                        enhanced['replayed_previous'] = True
+                        enhanced['applied_think_ms'] = applied_think_ms
+                        enhanced['latency_ms'] = int((time.perf_counter() - t0) * 1000)
+                        enhanced['session_id'] = session_id
+                    try:
+                        # Append brief history
+                        sess_hist = session.get('history', [])
+                        sess_hist.append({'type': 'user', 'text': message})
+                        sess_hist.append({'type': 'assistant', 'summary': enhanced.get('reply') if isinstance(enhanced, dict) else 'replayed'})
+                        session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
+                        _save_session_to_disk(session_id, session)
+                    except Exception:
+                        pass
+                    return jsonify(enhanced)
+                # No previous context
+                suggestions = [
+                    'Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs',
+                    'Route Mumbai to Singapore, monsoon season concerns',
+                ]
+                return jsonify({
+                    'success': True,
+                    'small_talk': True,
+                    'intent': 'repeat',
+                    'reply': "I don't have a previous analysis in this session. Try one of these to get started:",
+                    'suggestions': suggestions,
+                    'session_id': session_id
+                })
+
+            # Handle 'switch' intent: change current_context
+            if intent == 'switch':
+                # Parse target after 'switch to'
+                m = re.match(r"^\s*switch\s+to\s+(.+)$", message, flags=re.IGNORECASE)
+                target = m.group(1).strip() if m else ''
+                ctx = session.get('contexts') or {'suppliers': {}, 'routes': {}}
+                chosen = None
+                if target:
+                    # Try to normalize supplier target like "Name from Country" or "Name in Country"
+                    name_only = re.sub(r"\s+(from|in)\s+.*$", "", target, flags=re.IGNORECASE).strip()
+                    # Supplier exact or partial match (case-insensitive)
+                    for k in list(ctx.get('suppliers', {}).keys()):
+                        if k.lower() == target.lower() or k.lower() == name_only.lower() or k.lower() in target.lower():
+                            chosen = {'type': 'supplier', 'key': k}
+                            break
+                if not chosen and target:
+                    # Try route "origin to destination" or arrow
+                    t2 = target.replace('→', '->')
+                    t2 = re.sub(r"\s+to\s+", '->', t2, flags=re.IGNORECASE)
+                    t2 = re.sub(r"\s+", ' ', t2).strip()
+                    if '->' in t2:
+                        key = t2
+                        if key in ctx.get('routes', {}):
+                            chosen = {'type': 'route', 'key': key}
+                if chosen:
+                    session['current_context'] = chosen
+                    _save_session_to_disk(session_id, session)
+                    if chosen['type'] == 'supplier':
+                        sugg = ['Show full analysis', 'Draft a 2-week action plan', 'What if demand spikes 20%?']
+                        # If we have last prediction for this supplier, include a quick snapshot
+                        entry = (ctx.get('suppliers', {}).get(chosen['key']) or {})
+                        lp = entry.get('last_prediction') or session.get('last_prediction')
+                        if isinstance(lp, dict):
+                            try:
+                                score = float(lp.get('risk_score', 0))
+                                cat = lp.get('risk_category', 'Medium')
+                                msg = f"Switched to supplier context: {chosen['key']}. Last risk: {score:.1f}/100 ({cat})."
+                            except Exception:
+                                msg = f"Switched to supplier context: {chosen['key']}."
+                        else:
+                            msg = f"Switched to supplier context: {chosen['key']}."
+                    else:
+                        sugg = ['Show full analysis', 'Suggest alternative routes', "What's the timeline and cost range?"]
+                        entry = (ctx.get('routes', {}).get(chosen['key']) or {})
+                        lp = entry.get('last_prediction') or session.get('last_prediction')
+                        if isinstance(lp, dict):
+                            try:
+                                score = float(lp.get('risk_score', 0))
+                                cat = lp.get('risk_category', 'Medium')
+                                msg = f"Switched to route context: {chosen['key'].replace('->',' → ')}. Last risk: {score:.1f}/100 ({cat})."
+                            except Exception:
+                                msg = f"Switched to route context: {chosen['key'].replace('->',' → ')}."
+                        else:
+                            msg = f"Switched to route context: {chosen['key'].replace('->',' → ')}."
+                    return jsonify({
+                        'success': True,
+                        'small_talk': True,
+                        'intent': 'switch',
+                        'reply': msg,
+                        'suggestions': sugg,
+                        'session_id': session_id
+                    })
+                else:
+                    return jsonify({
+                        'success': True,
+                        'small_talk': True,
+                        'intent': 'switch',
+                        'reply': "I couldn't find that in this session. Say 'show contexts' to list saved ones.",
+                        'suggestions': ['show contexts', 'repeat', 'help'],
+                        'session_id': session_id
+                    })
+
+            # Handle 'summary' intent: summarize last/current context deterministically
+            if intent == 'summary':
+                ctx = session.get('contexts') or {'suppliers': {}, 'routes': {}}
+                cur = session.get('current_context') or {}
+                pred = None
+                sup_data = None
+                route_meta = None
+                analysis_hint = session.get('last_analysis_type')
+                if cur.get('type') == 'supplier' and cur.get('key') in ctx.get('suppliers', {}):
+                    entry = ctx['suppliers'][cur['key']]
+                    sup_data = entry.get('data')
+                    pred = entry.get('last_prediction')
+                    analysis_hint = 'supplier_analysis'
+                elif cur.get('type') == 'route' and cur.get('key') in ctx.get('routes', {}):
+                    entry = ctx['routes'][cur['key']]
+                    route_meta = entry.get('metadata')
+                    pred = entry.get('last_prediction')
+                    analysis_hint = 'route_risk_analysis'
+                # Fallback to last_* in session
+                if pred is None:
+                    pred = session.get('last_prediction')
+                    sup_data = sup_data or session.get('last_supplier_data')
+                    route_meta = route_meta or session.get('last_route_metadata')
+                if pred is not None:
+                    # Build a conversational summary without recomputing
+                    try:
+                        if analysis_hint == 'route_risk_analysis' and route_meta:
+                            summary = build_route_conversational_summary(route_meta, pred, sup_data or {}, turn_index=len(session.get('history', [])))
+                        else:
+                            summary = build_conversational_summary(sup_data or {}, pred, original_message=message, extracted_info=None, turn_index=len(session.get('history', [])))
+                    except Exception:
+                        # Safe fallback
+                        summary = f"Risk: {pred.get('risk_category', 'Medium')} ({int(round(pred.get('risk_score', 0)))}). Key factors: {', '.join(pred.get('key_risk_factors', [])[:3])}."
+                    minimal = {
+                        'success': True,
+                        'small_talk': True,
+                        'intent': 'summary',
+                        'reply': summary,
+                        'replayed_previous': True,
+                        'session_id': session_id,
+                    }
+                    try:
+                        sess_hist = session.get('history', [])
+                        sess_hist.append({'type': 'user', 'text': message})
+                        sess_hist.append({'type': 'assistant', 'summary': summary})
+                        session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
+                        _save_session_to_disk(session_id, session)
+                    except Exception:
+                        pass
+                    return jsonify(minimal)
+                else:
+                    return jsonify({
+                        'success': True,
+                        'small_talk': True,
+                        'intent': 'summary',
+                        'reply': "I don't have a previous analysis yet. Try analyzing a supplier or route first.",
+                        'suggestions': [
+                            'Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs',
+                            'Route Mumbai to Singapore, monsoon season concerns'
+                        ],
+                        'session_id': session_id
+                    })
+
+            # Handle 'show_contexts' intent: list saved contexts
+            if intent == 'show_contexts':
+                ctx = session.get('contexts') or {'suppliers': {}, 'routes': {}}
+                # Filter out accidental/command-like supplier labels (e.g., 'Switch → ...', 'Route: ...')
+                def _clean_names(names):
+                    out = []
+                    for n in names:
+                        if not n:
+                            continue
+                        low = n.lower()
+                        if low.startswith('switch') or low.startswith('route:') or low.startswith('give me the summary'):
+                            continue
+                        out.append(n)
+                    return out
+                suppliers = _clean_names(list(ctx.get('suppliers', {}).keys()))
+                routes = _clean_names(list(ctx.get('routes', {}).keys()))
+                if not suppliers and not routes:
+                    reply = "I don't have any saved contexts yet. Start with a supplier or route analysis."
+                    suggestions = [
+                        'Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs',
+                        'Route Mumbai to Singapore, monsoon season concerns'
+                    ]
+                else:
+                    parts = []
+                    if suppliers:
+                        parts.append("Suppliers: " + ", ".join(suppliers[:5]) + (" …" if len(suppliers) > 5 else ""))
+                    if routes:
+                        pretty = [r.replace('->', ' → ') for r in routes[:5]]
+                        parts.append("Routes: " + ", ".join(pretty) + (" …" if len(routes) > 5 else ""))
+                    reply = "Saved contexts — " + "; ".join(parts)
+                    # Offer quick switch suggestions for the first few
+                    suggestions = []
+                    for s in suppliers[:3]:
+                        suggestions.append(f"switch to {s}")
+                    for r in routes[:3]:
+                        suggestions.append(f"switch to {r.replace('->',' to ')}")
+                    if not suggestions:
+                        suggestions = ['switch to <name>', 'switch to <origin to destination>']
+                return jsonify({
+                    'success': True,
+                    'small_talk': True,
+                    'intent': 'show_contexts',
+                    'reply': reply,
+                    'suggestions': suggestions,
+                    'session_id': session_id
+                })
+
+            # Default small-talk responses (greeting/help/etc.)
             suggestions = [
                 'Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs',
                 'Route Mumbai to Singapore, monsoon season concerns',
@@ -1539,7 +1754,6 @@ def chat_analyze():
                 'applied_think_ms': applied_think_ms,
                 'session_id': session_id,
             }
-            # Update session history
             try:
                 sess_hist = session.get('history', [])
                 sess_hist.append({'type': 'user', 'text': message})
@@ -1569,10 +1783,49 @@ def chat_analyze():
         route_metadata = extracted.get('route_metadata')
         analysis_type = extracted.get('analysis_type', 'supplier_analysis')
 
+        # If remember=true and this looks like a follow-up, use current_context to fill missing details
+        if remember and is_followup_like(message):
+            cur = session.get('current_context') or {}
+            ctx = session.get('contexts') or {'suppliers': {}, 'routes': {}}
+            if analysis_type == 'route_risk_analysis':
+                if not route_metadata and cur.get('type') == 'route':
+                    rkey = cur.get('key')
+                    meta = (ctx.get('routes', {}).get(rkey) or {}).get('metadata')
+                    if isinstance(meta, dict):
+                        route_metadata = meta
+            else:
+                # supplier
+                sname = (supplier_data or {}).get('supplier_name') if isinstance(supplier_data, dict) else None
+                if (not sname or sname in ('', 'Unknown Company', 'Unknown')) and cur.get('type') == 'supplier':
+                    skey = cur.get('key')
+                    prev = (ctx.get('suppliers', {}).get(skey) or {}).get('data')
+                    if isinstance(prev, dict):
+                        # Merge a few core fields
+                        supplier_data = dict(prev) | dict(supplier_data or {})
+
+        # Memory-aware follow-up: If user omitted details, reuse last known context
+        if remember:
+            # If route analysis chosen but details missing, reuse last_route_metadata
+            if analysis_type == 'route_risk_analysis':
+                if not route_metadata:
+                    lm = session.get('last_route_metadata')
+                    if lm:
+                        route_metadata = lm
+                # Also ensure supplier_data lead_time_days or needed numbers are filled from last
+                if not supplier_data and session.get('last_supplier_data'):
+                    supplier_data = dict(session.get('last_supplier_data'))
+            else:
+                # Supplier analysis follow-up with missing supplier_name/location
+                prev = session.get('last_supplier_data')
+                if prev and isinstance(supplier_data, dict):
+                    for k in ('supplier_name','country','supplier_tier'):
+                        if not supplier_data.get(k):
+                            supplier_data[k] = prev.get(k)
+
         # Memory merge: fill missing from last context
         memory_used = False
         memory_fields = []
-        if remember and session.get('last_supplier_data') and isinstance(supplier_data, dict):
+        if remember and is_followup_like(message) and session.get('last_supplier_data') and isinstance(supplier_data, dict):
             supplier_data, filled = _merge_with_memory(supplier_data, session.get('last_supplier_data'))
             if filled:
                 memory_used = True
@@ -1663,7 +1916,7 @@ def chat_analyze():
             else:
                 prediction_result = predictor.predict_from_dict(enriched_supplier_data)
         else:
-            # Try deterministic mapping by normalized request text
+            # No anchor: reuse only for identical message text; otherwise compute new prediction
             norm_q = re.sub(r'\s+', ' ', message.strip().lower()) if message else ''
             by_msg = session.get('predictions_by_message') or {}
             if not fast and norm_q in by_msg and isinstance(by_msg[norm_q], dict):
@@ -1759,10 +2012,38 @@ def chat_analyze():
                 by_msg = session.get('predictions_by_message') or {}
                 by_msg[norm_q] = prediction_result
                 session['predictions_by_message'] = by_msg
+                session['last_analysis_type'] = analysis_type
+                # Update contexts registry and current_context
+                ctx = session.get('contexts') or {'suppliers': {}, 'routes': {}}
+                now_iso = datetime.utcnow().isoformat()
+                if analysis_type == 'route_risk_analysis' and route_metadata and route_metadata.get('origin') and route_metadata.get('destination'):
+                    rkey = f"{str(route_metadata.get('origin')).strip()}->{str(route_metadata.get('destination')).strip()}"
+                    ctx.setdefault('routes', {})[rkey] = {
+                        'metadata': route_metadata,
+                        'last_prediction': prediction_result,
+                        'last_fp': fp,
+                        'updated_at': now_iso,
+                    }
+                    session['current_context'] = {'type': 'route', 'key': rkey}
+                else:
+                    sname = enriched_supplier_data.get('supplier_name') if isinstance(enriched_supplier_data, dict) else None
+                    # Sanitize supplier name to avoid command-like pollution
+                    if sname:
+                        sname = re.sub(r"^(analyze|evaluate|check|assess)\s+", "", sname, flags=re.IGNORECASE).strip()
+                        sname = re.sub(r"^(switch\s*→\s*)", "", sname, flags=re.IGNORECASE).strip()
+                    if sname and sname not in ('Unknown Company', 'Unknown'):
+                        ctx.setdefault('suppliers', {})[sname] = {
+                            'data': enriched_supplier_data,
+                            'last_prediction': prediction_result,
+                            'last_fp': fp,
+                            'updated_at': now_iso,
+                        }
+                        session['current_context'] = {'type': 'supplier', 'key': sname}
+                session['contexts'] = ctx
                 # Append brief history
                 sess_hist = session.get('history', [])
                 sess_hist.append({'type': 'user', 'text': message})
-                sess_hist.append({'type': 'assistant', 'summary': minimal.get('reply')})
+                sess_hist.append({'type': 'assistant', 'summary': minimal.get('reply'), 'analysis_type': analysis_type, 'score': float(prediction_result.get('risk_score', 0))})
                 session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
                 _save_session_to_disk(session_id, session)
             except Exception:
@@ -1805,10 +2086,37 @@ def chat_analyze():
             by_msg = session.get('predictions_by_message') or {}
             by_msg[norm_q] = prediction_result
             session['predictions_by_message'] = by_msg
+            session['last_analysis_type'] = analysis_type
+            # Update contexts registry and current_context
+            ctx = session.get('contexts') or {'suppliers': {}, 'routes': {}}
+            now_iso = datetime.utcnow().isoformat()
+            if analysis_type == 'route_risk_analysis' and route_metadata and route_metadata.get('origin') and route_metadata.get('destination'):
+                rkey = f"{str(route_metadata.get('origin')).strip()}->{str(route_metadata.get('destination')).strip()}"
+                ctx.setdefault('routes', {})[rkey] = {
+                    'metadata': route_metadata,
+                    'last_prediction': prediction_result,
+                    'last_fp': fp,
+                    'updated_at': now_iso,
+                }
+                session['current_context'] = {'type': 'route', 'key': rkey}
+            else:
+                sname = enriched_supplier_data.get('supplier_name') if isinstance(enriched_supplier_data, dict) else None
+                if sname:
+                    sname = re.sub(r"^(analyze|evaluate|check|assess)\s+", "", sname, flags=re.IGNORECASE).strip()
+                    sname = re.sub(r"^(switch\s*→\s*)", "", sname, flags=re.IGNORECASE).strip()
+                if sname and sname not in ('Unknown Company', 'Unknown'):
+                    ctx.setdefault('suppliers', {})[sname] = {
+                        'data': enriched_supplier_data,
+                        'last_prediction': prediction_result,
+                        'last_fp': fp,
+                        'updated_at': now_iso,
+                    }
+                    session['current_context'] = {'type': 'supplier', 'key': sname}
+            session['contexts'] = ctx
             sess_hist = session.get('history', [])
             sess_hist.append({'type': 'user', 'text': message})
             if isinstance(enhanced, dict):
-                sess_hist.append({'type': 'assistant', 'summary': enhanced.get('reply')})
+                sess_hist.append({'type': 'assistant', 'summary': enhanced.get('reply'), 'analysis_type': analysis_type, 'score': float(prediction_result.get('risk_score', 0))})
             session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
             _save_session_to_disk(session_id, session)
         except Exception:
