@@ -22,8 +22,8 @@ class RiskPredictor:
         # Flag: optionally use classifier for category predictions
         use_cls_env = os.getenv('USE_CLASSIFIER_INFERENCE', '0').strip().lower()
         self.use_classifier_for_categories = use_cls_env in {'1', 'true', 'yes', 'on'}
-        # Default thresholds for Low/Medium/High categories; can be overridden by thresholds.json
-        self.thresholds = {'t1': 33.0, 't2': 66.0}
+        # Default thresholds for Low/Medium/High categories: <40 Low, 40-69 Medium, >=70 High
+        self.thresholds = {'t1': 40.0, 't2': 70.0}
         self.feature_names = [
             'financial_health_score', 'delivery_performance', 'quality_score',
             'price_volatility', 'geopolitical_risk', 'weather_impact_score',
@@ -185,6 +185,15 @@ class RiskPredictor:
                 except Exception as ce:
                     logger.warning(f"Calibration predict failed, using raw scores: {ce}")
             
+            # Normalize scale: some models/calibrators output 0..1 probabilities
+            try:
+                max_val = float(np.nanmax(risk_scores)) if np.size(risk_scores) else 0.0
+                min_val = float(np.nanmin(risk_scores)) if np.size(risk_scores) else 0.0
+                if 0.0 <= min_val and max_val <= 1.000001:
+                    risk_scores = risk_scores * 100.0
+                    logger.info("Scaled risk scores from 0..1 to 0..100")
+            except Exception as se:
+                logger.warning(f"Risk score scaling check failed: {se}")
             # Ensure scores are within valid range
             risk_scores = np.clip(risk_scores, 0, 100)
             
@@ -197,19 +206,19 @@ class RiskPredictor:
             raise e
     
     def predict_risk_category(self, risk_scores):
-        """Convert risk scores to categories"""
+        """Convert risk scores to categories using thresholds: <40 Low, 40-69 Medium, >=70 High"""
         try:
             if self.use_classifier_for_categories and self.classifier is not None:
                 logger.warning("predict_risk_category called with scores while classifier inference is enabled; falling back to threshold mapping.")
-            t1, t2 = self.thresholds['t1'], self.thresholds['t2']
+            # Use consistent thresholds: 40 and 70
             categories = []
             for score in risk_scores:
-                if score <= t1:
-                    categories.append("Low")
-                elif score <= t2:
+                if score >= 70:
+                    categories.append("High")
+                elif score >= 40:
                     categories.append("Medium")
                 else:
-                    categories.append("High")
+                    categories.append("Low")
             
             return categories
             

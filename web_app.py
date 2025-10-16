@@ -53,6 +53,9 @@ formatter = logging.Formatter('[%(asctime)s] %(levelname)s in %(module)s: %(mess
 handler.setFormatter(formatter)
 logger.addHandler(handler)
 
+# Fingerprint/version salt to invalidate stale cached predictions when logic changes
+FP_VERSION = "2-catfix-20251017"
+
 # Simple in-memory latency metrics
 METRICS: Dict[str, Dict[str, Any]] = {
     'chat': {'count': 0, 'sum_ms': 0.0, 'min_ms': None, 'max_ms': None, 'last_ms': []},
@@ -1697,8 +1700,14 @@ def generate_enhanced_response(
     Generate enhanced response with action plan, timeline, and detailed recommendations
     Handles both supplier analysis and route analysis
     """
-    risk_score = prediction_result['risk_score']
-    risk_category = prediction_result['risk_category']
+    risk_score = float(prediction_result.get('risk_score', 0))
+    # Recompute category from score to ensure consistency
+    if risk_score >= 70:
+        risk_category = 'High'
+    elif risk_score >= 40:
+        risk_category = 'Medium'
+    else:
+        risk_category = 'Low'
     
     # Route-specific analysis
     if analysis_type == 'route_risk_analysis' and route_metadata:
@@ -1815,8 +1824,13 @@ def generate_route_enhanced_response(supplier_data, prediction_result, route_met
     """
     Generate enhanced response specifically for route risk analysis
     """
-    risk_score = prediction_result['risk_score']
-    risk_category = prediction_result['risk_category']
+    risk_score = float(prediction_result.get('risk_score', 0))
+    if risk_score >= 70:
+        risk_category = 'High'
+    elif risk_score >= 40:
+        risk_category = 'Medium'
+    else:
+        risk_category = 'Low'
     
     # Normalize route metadata with safe defaults to avoid KeyError
     route_metadata = dict(route_metadata or {})
@@ -2182,35 +2196,51 @@ def generate_route_timeline(risk_category, route_metadata):
         }
 
 def generate_route_recommendations(route_metadata, prediction_result):
-    """Generate route-specific strategic recommendations"""
-    recommendations = []
-    
-    # Seasonal recommendations
-    recommendations.append({
-        'category': 'Timing Optimization',
-        'recommendation': 'Schedule shipments during optimal weather windows',
-        'details': f"Best seasons: {route_metadata.get('seasonal_factors', {}).get('optimal_window', 'October-March')}",
-        'impact': 'High'
-    })
-    
-    # Cost optimization
-    cost_info = route_metadata.get('estimated_cost_range', {'min_cost_usd': 1500, 'max_cost_usd': 3500, 'unit': 'per shipment'})
-    recommendations.append({
-        'category': 'Cost Management', 
-        'recommendation': 'Leverage volume discounts and consolidation',
-        'details': f"Current estimate: ${cost_info['min_cost_usd']:,}-${cost_info['max_cost_usd']:,} {cost_info['unit']}",
-        'impact': 'Medium'
-    })
-    
-    # Route diversification
-    recommendations.append({
-        'category': 'Risk Diversification',
-        'recommendation': 'Develop multi-route strategy',
-        'details': f"Primary alternatives: {', '.join((route_metadata.get('alternative_routes') or [])[:3])}",
-        'impact': 'High'
-    })
-    
-    return recommendations
+    """Generate route-specific strategic recommendations that vary by risk, route, and signals."""
+    out = []
+    risk_score = float(prediction_result.get('risk_score', 0))
+    # Category logic: match summary logic
+    if risk_score >= 70:
+        risk_category = 'High'
+    elif risk_score >= 40:
+        risk_category = 'Medium'
+    else:
+        risk_category = 'Low'
+    # Route context
+    origin = route_metadata.get('origin', 'Origin')
+    destination = route_metadata.get('destination', 'Destination')
+    mode = route_metadata.get('primary_shipping_mode', 'Sea')
+    dist_km = float(route_metadata.get('distance_km', 0))
+    # Signals
+    signals = route_metadata.get('signals') or {}
+    weather = signals.get('route', {}).get('weather_risk_avg', 0)
+    news = signals.get('news', {}).get('weighted_risk', 0)
+    hazard = signals.get('hazards', {}).get('hazard_risk', 0)
+    # Dynamic recs
+    if risk_category == 'High':
+        out.append({'category': 'Contingency', 'recommendation': 'Pre-book fallback capacity', 'details': 'Agree diversion triggers and backup ports', 'impact': 'High'})
+        out.append({'category': 'Insurance', 'recommendation': 'Secure comprehensive cargo insurance', 'details': 'Include delay/weather clauses', 'impact': 'High'})
+    elif risk_category == 'Medium':
+        out.append({'category': 'Timing Optimization', 'recommendation': 'Book around safer weather windows', 'details': f"Best seasons: {route_metadata.get('seasonal_factors', {}).get('optimal_window', 'Oct–Mar')}", 'impact': 'Medium'})
+        out.append({'category': 'Documentation', 'recommendation': 'Verify customs/documents early', 'details': 'Pre-clear sensitive cargo', 'impact': 'Medium'})
+    else:
+        out.append({'category': 'Standard Ops', 'recommendation': 'Proceed with standard tracking cadence', 'details': 'Weekly check-in; capture learnings', 'impact': 'Low'})
+    # Signal-driven
+    if float(weather) >= 50:
+        out.append({'category': 'Weather', 'recommendation': 'Shift departure by 3–5 days', 'details': f"Weather risk avg: {weather}", 'impact': 'High' if risk_category == 'High' else 'Medium'})
+    if float(news) >= 40:
+        out.append({'category': 'Geopolitical', 'recommendation': 'Use experienced broker', 'details': f"News risk: {news}", 'impact': 'Medium'})
+    if float(hazard) > 0:
+        out.append({'category': 'Hazards', 'recommendation': 'Pre-agree alternate ports', 'details': f"Hazard signal: {hazard}", 'impact': 'High'})
+    # Route-specific variety
+    if mode.lower().startswith('sea') and dist_km > 6000:
+        out.append({'category': 'Waypoints', 'recommendation': 'Define diversion waypoints', 'details': f"Long-haul sea route: {int(dist_km)} km", 'impact': 'High'})
+    elif mode.lower().startswith('air'):
+        out.append({'category': 'Direct vs Multi-stop', 'recommendation': 'Prefer direct long-haul', 'details': 'Avoid missed connections', 'impact': 'Medium'})
+    elif mode.lower().startswith('road') or mode.lower().startswith('rail'):
+        out.append({'category': 'Border Window', 'recommendation': 'Plan customs/border clearance', 'details': 'Coordinate broker for smooth transit', 'impact': 'Medium'})
+    # Cap to 4 recs
+    return out[:4]
 
 def get_route_risk_description(risk_score):
     """Get route-specific risk description"""
@@ -3264,6 +3294,7 @@ def chat_analyze():
             'data': enriched_supplier_data,
             'analysis_type': analysis_type,
             'q': re.sub(r'\s+', ' ', message.strip().lower()) if message else '',
+            'v': FP_VERSION,
         }
         fp = _fingerprint_payload(fp_payload)
         enriched_json = json.dumps(enriched_supplier_data, sort_keys=True, separators=(",", ":"))
@@ -3313,7 +3344,14 @@ def chat_analyze():
                 spread = abs(float(rt.get('weather_risk_max') or 0) - float(rt.get('weather_risk_avg') or 0))
                 bump = min(3.0, spread * 0.05)
                 _scaled = min(100.0, _scaled + bump)
-            prediction_result = dict(prediction_result) | {'risk_score': _scaled}
+            # Recompute category consistently from scaled score: <40 Low, 40–69 Medium, >=70 High
+            if _scaled >= 70:
+                _cat = 'High'
+            elif _scaled >= 40:
+                _cat = 'Medium'
+            else:
+                _cat = 'Low'
+            prediction_result = dict(prediction_result) | {'risk_score': _scaled, 'risk_category': _cat}
         except Exception:
             pass
 

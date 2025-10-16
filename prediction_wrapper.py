@@ -160,15 +160,13 @@ class CustomDataPredictor:
             # Ensure risk score is in valid range
             risk_score = max(0.0, min(100.0, float(risk_score)))
             
-            # Determine risk category
-            if risk_score <= 25:
-                risk_category = "Low"
-            elif risk_score <= 50:
-                risk_category = "Medium"
-            elif risk_score <= 75:
+            # Determine risk category (consistent across app): <40 Low, 40–69 Medium, >=70 High
+            if risk_score >= 70:
                 risk_category = "High"
+            elif risk_score >= 40:
+                risk_category = "Medium"
             else:
-                risk_category = "Critical"
+                risk_category = "Low"
             
             return {
                 'risk_score': risk_score,
