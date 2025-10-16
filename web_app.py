@@ -2902,20 +2902,25 @@ def predict_risk():
     }
     """
     try:
+        t0 = time.perf_counter()
         if not predictor:
-            return jsonify({
+            resp = jsonify({
                 'success': False,
                 'error': 'Prediction system not initialized'
-            }), 500
+            })
+            _maybe_sleep_to_target(t0)
+            return resp, 500
         
         # Get JSON data from request
         data = request.get_json()
         
         if not data:
-            return jsonify({
+            resp = jsonify({
                 'success': False,
                 'error': 'No JSON data provided'
-            }), 400
+            })
+            _maybe_sleep_to_target(t0)
+            return resp, 400
         
         logger.info(f"Received prediction request for supplier: {data.get('supplier_name', 'Unknown')}")
         
@@ -2923,11 +2928,13 @@ def predict_risk():
         validation = predictor.validate_input_data(data)
         if not validation['valid']:
             logger.warning(f"Data validation failed: {validation['errors']}")
-            return jsonify({
+            resp = jsonify({
                 'success': False,
                 'error': 'Data validation failed',
                 'validation_errors': validation['errors']
-            }), 400
+            })
+            _maybe_sleep_to_target(t0)
+            return resp, 400
         
         # Make prediction
         result = predictor.predict_from_dict(data)
@@ -2950,13 +2957,18 @@ def predict_risk():
         
         logger.info(f"Prediction completed - Risk Score: {response['risk_score']}, Category: {response['risk_category']}")
         
-        return jsonify(response)
+        resp = jsonify(response)
+        _maybe_sleep_to_target(t0)
+        return resp
         
     except Exception as e:
         error_msg = f"Prediction error: {str(e)}"
         logger.error(error_msg)
         logger.error(traceback.format_exc())
-        
+        try:
+            _maybe_sleep_to_target(t0)
+        except Exception:
+            pass
         return jsonify({
             'success': False,
             'error': error_msg,
@@ -2967,29 +2979,39 @@ def predict_risk():
 def validate_input():
     """Validate supplier data without making a prediction"""
     try:
+        t0 = time.perf_counter()
         if not predictor:
-            return jsonify({
+            resp = jsonify({
                 'success': False,
                 'error': 'Validation system not initialized'
-            }), 500
+            })
+            _maybe_sleep_to_target(t0)
+            return resp, 500
         
         data = request.get_json()
         if not data:
-            return jsonify({
+            resp = jsonify({
                 'success': False,
                 'error': 'No JSON data provided'
-            }), 400
+            })
+            _maybe_sleep_to_target(t0)
+            return resp, 400
         
         validation = predictor.validate_input_data(data)
-        
-        return jsonify({
+        resp = jsonify({
             'success': True,
             'valid': validation['valid'],
             'errors': validation.get('errors', []),
             'warnings': validation.get('warnings', [])
         })
+        _maybe_sleep_to_target(t0)
+        return resp
         
     except Exception as e:
+        try:
+            _maybe_sleep_to_target(t0)
+        except Exception:
+            pass
         return jsonify({
             'success': False,
             'error': f'Validation error: {str(e)}'

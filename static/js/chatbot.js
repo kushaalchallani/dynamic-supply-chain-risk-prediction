@@ -764,7 +764,11 @@ function generateFastResponseHTML(raw) {
     const category = pred.risk_category || 'Medium';
     const riskLevel = category.toLowerCase();
     const reply = raw.reply ? escapeHtml(raw.reply) : '';
-    const appliedThink = typeof raw.applied_think_ms === 'number' ? `${raw.applied_think_ms} ms` : '—';
+    // Prefer real compute time reported by the server; fallback to any client-applied think time
+    const computeMs = (typeof raw.latency_ms === 'number')
+        ? raw.latency_ms
+        : (typeof raw.applied_think_ms === 'number' ? raw.applied_think_ms : null);
+    const appliedThink = computeMs !== null ? `${computeMs} ms` : '—';
     const previewPlan = (raw.preview?.action_plan || []).slice(0, 3);
     const previewTimeline = raw.preview?.timeline || {};
 
@@ -833,7 +837,7 @@ function generateFastResponseHTML(raw) {
             </div>
             <div class="risk-score-section">
                 <div class="risk-score-display ${riskLevel}">${score}/100</div>
-                <p class="risk-description">Fast pass completed • Think time: ${appliedThink}</p>
+                <p class="risk-description">Fast pass completed • Compute time: ${appliedThink}</p>
             </div>
             <div class="response-sections">
                 ${planHtml}
