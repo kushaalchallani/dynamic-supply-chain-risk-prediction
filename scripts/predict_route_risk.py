@@ -13,11 +13,16 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 from typing import Dict, Any, List, Tuple, Optional
 import sys
+import statistics
+import datetime as dt
 
 import pandas as pd
+import requests
+from dotenv import load_dotenv
 
 # repo root in path
 sys.path.append(str(Path(__file__).resolve().parents[1]))
@@ -29,10 +34,24 @@ from scripts.fetch_news_events import fetch_news as newsapi_fetch, simple_sentim
 DATA_DIR = Path("data/signals")
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
+# Load .env so API keys like STORMGLASS_API_KEY are available without manual export
+load_dotenv(dotenv_path=Path(__file__).resolve().parents[1] / ".env")
+
 
 def read_latest_news_risk(name: str) -> float:
     path = DATA_DIR / f"news_{name}.csv"
     if not path.exists():
+        return 15.0
+    try:
+        df = pd.read_csv(path)
+        if df.empty:
+            return 15.0
+        last_date = df["date"].iloc[-1]
+        sdf = df[df["date"] == last_date]
+        if sdf.empty:
+            sdf = df
+        return float(sdf["geopolitical_risk"].mean())
+    except Exception:
         return 15.0
 def _region_for(lat: float, lon: float) -> Optional[str]:
     """Very simple region tagging by bounding boxes relevant to Indo-Pacific routes."""
@@ -104,17 +123,168 @@ def _weighted_route_news_risk(waypoints: List[Tuple[float, float]], from_days: i
     for r, cnt in region_counts.items():
         weighted += by_region.get(r, 0.0) * (cnt / total_pts)
     return {"regions": list(region_counts.keys()), "weighted_risk": float(round(weighted, 2)), "by_region": by_region}
+
+
+def _stormglass_marine_risk(lat: float, lon: float) -> Optional[float]:
+    """Compute a simple marine risk from Stormglass (waveHeight, windGust, windSpeed, swellHeight).
+    Returns None if no key or API error."""
+    key = os.getenv("STORMGLASS_API_KEY")
+    if not key:
+        return None
     try:
-        df = pd.read_csv(path)
-        if df.empty:
-            return 15.0
-        last_date = df["date"].iloc[-1]
-        sdf = df[df["date"] == last_date]
-        if sdf.empty:
-            sdf = df
-        return float(sdf["geopolitical_risk"].mean())
+        url = "https://api.stormglass.io/v2/weather/point"
+        # Request next 24 hours window
+        start = dt.datetime.utcnow()
+        end = start + dt.timedelta(hours=24)
+        params = {
+            "lat": lat,
+            "lng": lon,
+            "params": "waveHeight,windGust,windSpeed,swellHeight",
+            "source": "noaa",
+            "start": start.replace(microsecond=0).isoformat() + "Z",
+            "end": end.replace(microsecond=0).isoformat() + "Z",
+        }
+        resp = requests.get(url, headers={"Authorization": key}, params=params, timeout=20)
+        resp.raise_for_status()
+        data = resp.json() or {}
+        hours = data.get("hours", [])
+        if not hours:
+            return None
+        wave_vals: List[float] = []
+        gust_vals: List[float] = []
+        wind_vals: List[float] = []
+        swell_vals: List[float] = []
+        for h in hours:
+            v = h.get("waveHeight", {})
+            if isinstance(v, dict) and "noaa" in v:
+                wave_vals.append(float(v["noaa"]))
+            v = h.get("windGust", {})
+            if isinstance(v, dict) and "noaa" in v:
+                gust_vals.append(float(v["noaa"]))
+            v = h.get("windSpeed", {})
+            if isinstance(v, dict) and "noaa" in v:
+                wind_vals.append(float(v["noaa"]))
+            v = h.get("swellHeight", {})
+            if isinstance(v, dict) and "noaa" in v:
+                swell_vals.append(float(v["noaa"]))
+        def _avg(lst: List[float]) -> float:
+            return statistics.fmean(lst) if lst else 0.0
+        wave = _avg(wave_vals)        # meters
+        gust = _avg(gust_vals)        # m/s
+        wind = _avg(wind_vals)        # m/s
+        swell = _avg(swell_vals)      # meters
+        # Heuristic: emphasize waves and gusts; cap at 100
+        wave_risk = min(45.0, wave * 15.0)            # 3 m -> 45
+        gust_risk = min(30.0, gust * 3.0)             # 10 m/s -> 30
+        wind_risk = min(15.0, wind * 1.5)             # 10 m/s -> 15
+        swell_risk = min(10.0, swell * 5.0)           # 2 m -> 10
+        return float(round(wave_risk + gust_risk + wind_risk + swell_risk, 2))
     except Exception:
-        return 15.0
+        return None
+
+
+# ------------------------ GDACS integration (no API key) ------------------------
+def _gdacs_fetch_events() -> List[Dict[str, Any]]:
+    url = "https://www.gdacs.org/gdacsapi/api/alerts/geteventlist"
+    try:
+        r = requests.get(url, timeout=20)
+        r.raise_for_status()
+        data = r.json()
+        if isinstance(data, dict):
+            # Some responses nest under 'features' or similar; normalize to list of dicts
+            for k in ("events", "results", "features"):
+                if k in data and isinstance(data[k], list):
+                    return data[k]
+            return []
+        if isinstance(data, list):
+            return data
+        return []
+    except Exception:
+        return []
+
+
+def _gdacs_event_coords(ev: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+    for lat_key in ("lat", "latitude", "eventlatitude"):
+        if lat_key in ev:
+            lat = float(ev[lat_key])
+            break
+    else:
+        return None
+    for lon_key in ("lon", "longitude", "eventlongitude"):
+        if lon_key in ev:
+            lon = float(ev[lon_key])
+            break
+    else:
+        return None
+    return (lat, lon)
+
+
+def _haversine_km(a: Tuple[float, float], b: Tuple[float, float]) -> float:
+    import math
+    R = 6371.0
+    lat1, lon1 = math.radians(a[0]), math.radians(a[1])
+    lat2, lon2 = math.radians(b[0]), math.radians(b[1])
+    dlat = lat2 - lat1
+    dlon = lon2 - lon1
+    h = math.sin(dlat/2)**2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon/2)**2
+    return 2 * R * math.asin(min(1.0, math.sqrt(h)))
+
+
+def _gdacs_hazard_risk(waypoints: List[Tuple[float, float]], lookback_days: int = 7) -> Dict[str, Any]:
+    # Fetch and score hazards near route; return overall risk (0-30) and matched events
+    events = _gdacs_fetch_events()
+    if not events:
+        return {"hazard_risk": 0.0, "matches": []}
+    # Time window filtering if dates exist
+    cutoff = dt.datetime.utcnow() - dt.timedelta(days=lookback_days)
+    matched: List[Dict[str, Any]] = []
+    for ev in events:
+        # Basic filters by level
+        level = str(ev.get("alertlevel", ev.get("episodealertlevel", ""))).lower()
+        if level not in ("green", "orange", "red"):
+            continue
+        coords = _gdacs_event_coords(ev)
+        if not coords:
+            continue
+        # Distance score: within 300km strong, up to 800km diminishing
+        min_dist = min((_haversine_km(coords, wp) for wp in waypoints), default=1e9)
+        if min_dist > 800:
+            continue
+        # Date check (if fromdate provided)
+        ok_time = True
+        for k in ("fromdate", "pubdate", "updatedate"):
+            if k in ev:
+                try:
+                    # GDACS dates often ISO-like
+                    t = str(ev[k]).split(".")[0].replace("Z", "")
+                    dt_obj = dt.datetime.fromisoformat(t)
+                    ok_time = dt_obj >= cutoff
+                    break
+                except Exception:
+                    ok_time = True
+        if not ok_time:
+            continue
+        # Base risk by level
+        base = 5 if level == "green" else 15 if level == "orange" else 30
+        # Distance attenuation: linear 0-300km full, 300-800km scaled
+        if min_dist <= 300:
+            dist_factor = 1.0
+        else:
+            dist_factor = max(0.2, (800 - min_dist) / 500)
+        risk = float(round(base * dist_factor, 2))
+        matched.append({
+            "eventtype": ev.get("eventtype", ""),
+            "alertlevel": level,
+            "lat": coords[0],
+            "lon": coords[1],
+            "min_distance_km": round(min_dist, 2),
+            "risk": risk,
+        })
+    if not matched:
+        return {"hazard_risk": 0.0, "matches": []}
+    # Use max risk along route to capture worst hazard
+    overall = float(round(max(m["risk"] for m in matched), 2))
+    return {"hazard_risk": overall, "matches": matched}
 
 
 def main() -> None:
@@ -156,6 +326,23 @@ def main() -> None:
     if not news_geo_risk or news_geo_risk == 0.0:
         news_geo_risk = read_latest_news_risk(args.news_name)
 
+    # Stormglass marine risk (start/end average); blend into weather_risk if available
+    marine_risk_vals: List[float] = []
+    for lat, lon in [(args.start_lat, args.start_lon), (args.end_lat, args.end_lon)]:
+        mr = _stormglass_marine_risk(lat, lon)
+        if mr is not None:
+            marine_risk_vals.append(mr)
+    marine_risk = float(round(statistics.fmean(marine_risk_vals), 2)) if marine_risk_vals else None
+    if marine_risk is not None:
+        # Blend: 70% route weather, 30% marine
+        weather_risk = float(round(0.7 * weather_risk + 0.3 * marine_risk, 2))
+
+    # GDACS hazard risk near route; add as a bump to weather_risk (cap at 100)
+    hazards = _gdacs_hazard_risk(waypoints, lookback_days=7)
+    hazard_risk = float(hazards.get("hazard_risk", 0.0))
+    if hazard_risk > 0:
+        weather_risk = float(min(100.0, round(weather_risk + hazard_risk, 2)))
+
     payload: Dict[str, Any] = {
         "supplier_name": args.supplier_name,
         "country": args.country,
@@ -192,6 +379,10 @@ def main() -> None:
             "by_region": region_news.get("by_region", {}),
             "weighted_geopolitical_risk": news_geo_risk,
         },
+        "marine": {
+            "stormglass_risk": marine_risk,
+        },
+        "hazards": hazards,
         "input": payload,
         "result": result,
     }, indent=2))
