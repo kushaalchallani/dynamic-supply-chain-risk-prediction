@@ -10,7 +10,7 @@ const CHAT_CONFIG = {
     TYPING_DELAY: 2000,
     AUTO_SCROLL_DELAY: 100,
     VOICE_TIMEOUT: 30000,
-    THINK_MS_DEFAULT: 10000,
+    THINK_MS_DEFAULT: 800,
     REMEMBER_DEFAULT: true,
     FAST_MODE_DEFAULT: true
 };
@@ -265,8 +265,8 @@ async function processMessage(message) {
         console.log('🔗 API Endpoint:', CHAT_ENDPOINTS.chat);
         
         // Call chat API with enhanced error handling
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 30000); // 30 second timeout
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 60000); // 60s timeout to reduce AbortError on slower analyses
         
         // Ensure we have a session id
         if (!sessionId) {
@@ -344,7 +344,36 @@ async function processMessage(message) {
         let errorMessage = 'Failed to get AI response. Please check your connection and try again.';
         
         if (error.name === 'AbortError') {
-            errorMessage = '⏱️ Request timed out. The server might be busy. Please try again.';
+            // Auto-retry once with a short think and tighter cap
+            try {
+                const retryController = new AbortController();
+                const retryTimeout = setTimeout(() => retryController.abort(), 15000);
+                const retryBody = {
+                    message: message,
+                    session_id: sessionId,
+                    remember: CHAT_CONFIG.REMEMBER_DEFAULT,
+                    think_ms: 200,
+                    fast: true,
+                    use_live: false,
+                    history: messageHistory.slice(-4).map(h => ({ type: h.type, message: h.message, response_summary: h.response?.conversational_summary }))
+                };
+                const retryResp = await fetch(CHAT_ENDPOINTS.chat, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(retryBody),
+                    signal: retryController.signal
+                });
+                clearTimeout(retryTimeout);
+                if (retryResp.ok) {
+                    const retryJson = await retryResp.json();
+                    addAIResponse(retryJson);
+                    messageHistory.push({ type: 'assistant', response: retryJson, timestamp: new Date().toISOString() });
+                    return; // handled via retry
+                }
+            } catch (retryErr) {
+                // fall through to UI message
+            }
+            errorMessage = '⏱️ Request timed out. I tried a quick retry but it also timed out. Please try again.';
         } else if (error.message.includes('Failed to fetch')) {
             errorMessage = '🔌 Network connection error. Please check your internet connection and try again.';
         } else if (error.message.includes('500')) {

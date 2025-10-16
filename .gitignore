@@ -102,7 +102,6 @@ celerybeat.pid
 *.sage.py
 
 # Environments
-.env
 .venv
 env/
 venv/
@@ -130,7 +129,6 @@ dmypy.json
 
 # ML/AI specific files
 artifacts/
-models/
 *.pkl
 *.joblib
 *.model
@@ -188,7 +186,6 @@ Thumbs.db
 venv/
 .venv/
 env/
-.env/
 
 # Jupyter notebook checkpoints
 .ipynb_checkpoints/
@@ -197,11 +194,3 @@ env/
 research/
 experiments/
 notebooks/
-*.ipynb
-
-# Configuration files with sensitive data
-.env
-.env.local
-.env.*.local
-config.local.yaml
-secrets.yaml

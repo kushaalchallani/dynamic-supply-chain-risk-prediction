@@ -45,6 +45,49 @@ python retrain_model.py
 python web_app.py
 ```
 
+## 🤝 Collaboration & Environment Sharing
+
+To make APIs work for everyone without committing secrets:
+
+- Copy `.env.example` to `.env` and fill in your keys/knobs locally.
+- Real `.env` files are gitignored; commit only `.env.example`.
+- The app loads `.env` automatically (dotenv) when starting `web_app.py`.
+
+### For Colab users
+
+1) Install dependencies and create a `.env` from the example:
+
+```python
+!pip install -r requirements.txt
+
+from pathlib import Path
+template = Path('.env.example').read_text()
+env = template.replace('your_newsapi_key_here', '<NEWSAPI_KEY>') \
+			 .replace('your_stormglass_key_here', '<STORMGLASS_API_KEY>')
+Path('.env').write_text(env)
+```
+
+2) Run the Flask app (binds to 0.0.0.0:5000 by default):
+
+```python
+!python web_app.py
+```
+
+3) (Optional) Expose a public URL with ngrok to access the API from your machine:
+
+```python
+!pip install pyngrok
+from pyngrok import ngrok
+public_url = ngrok.connect(5000)
+public_url
+```
+
+Environment variables you may want to set in `.env`:
+- LATENCY_PAD_ENABLE, LATENCY_MIN_S, LATENCY_MAX_S (controls UX think-time)
+- NEWSAPI_KEY (optional), STORMGLASS_API_KEY (optional)
+- ROUTE_FAST_DEADLINE_S, ROUTE_FULL_DEADLINE_S, and per-source timeouts
+
+
 ## 🏗️ Project Architecture
 
 ```

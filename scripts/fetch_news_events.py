@@ -62,7 +62,12 @@ def fetch_news(query: str, from_days: int = 3, page_size: int = 50) -> Dict[str,
         "pageSize": page_size,
         "apiKey": key,
     }
-    resp = requests.get(API_URL, params=params, timeout=30)
+    # Keep external call snappy; allow override
+    try:
+        timeout_s = float(os.getenv("NEWSAPI_TIMEOUT_S", "2.5"))
+    except Exception:
+        timeout_s = 2.5
+    resp = requests.get(API_URL, params=params, timeout=timeout_s)
     resp.raise_for_status()
     return resp.json()
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import List, Tuple, Dict, Any
 import math
 
+import os
 import requests
 
 # Reuse the same API and fields as our weather fetcher
@@ -61,9 +62,18 @@ def fetch_hourly(lat: float, lon: float, days: int = 1) -> Dict[str, Any]:
         "forecast_days": days,
         "timezone": "auto",
     }
-    resp = requests.get(API_URL, params=params, timeout=30)
-    resp.raise_for_status()
-    return resp.json().get("hourly", {})
+    # Keep remote calls snappy; allow override via env
+    try:
+        timeout_s = float(os.getenv("OPEN_METEO_TIMEOUT_S", "2"))
+    except Exception:
+        timeout_s = 2.0
+    try:
+        resp = requests.get(API_URL, params=params, timeout=timeout_s)
+        resp.raise_for_status()
+        return resp.json().get("hourly", {})
+    except Exception:
+        # On timeout or error, return empty to continue with neutral risk
+        return {}
 
 
 def compute_weather_risk(hourly: Dict[str, list]) -> float:

@@ -144,7 +144,11 @@ def _stormglass_marine_risk(lat: float, lon: float) -> Optional[float]:
             "start": start.replace(microsecond=0).isoformat() + "Z",
             "end": end.replace(microsecond=0).isoformat() + "Z",
         }
-        resp = requests.get(url, headers={"Authorization": key}, params=params, timeout=20)
+        try:
+            t_s = float(os.getenv("STORMGLASS_TIMEOUT_S", "2.5"))
+        except Exception:
+            t_s = 2.5
+        resp = requests.get(url, headers={"Authorization": key}, params=params, timeout=t_s)
         resp.raise_for_status()
         data = resp.json() or {}
         hours = data.get("hours", [])
@@ -187,7 +191,11 @@ def _stormglass_marine_risk(lat: float, lon: float) -> Optional[float]:
 def _gdacs_fetch_events() -> List[Dict[str, Any]]:
     url = "https://www.gdacs.org/gdacsapi/api/alerts/geteventlist"
     try:
-        r = requests.get(url, timeout=20)
+        try:
+            t_s = float(os.getenv("GDACS_TIMEOUT_S", "2.0"))
+        except Exception:
+            t_s = 2.0
+        r = requests.get(url, timeout=t_s)
         r.raise_for_status()
         data = r.json()
         if isinstance(data, dict):

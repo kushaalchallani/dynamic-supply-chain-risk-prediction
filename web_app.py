@@ -21,6 +21,7 @@ from functools import lru_cache
 import uuid
 import math
 from typing import Optional, Dict, Any, List
+import concurrent.futures
 
 # Import real-world data functions
 try:
@@ -50,8 +51,60 @@ formatter = logging.Formatter('[%(asctime)s] %(levelname)s in %(module)s: %(mess
 handler.setFormatter(formatter)
 logger.addHandler(handler)
 
+# Simple in-memory latency metrics
+METRICS: Dict[str, Dict[str, Any]] = {
+    'chat': {'count': 0, 'sum_ms': 0.0, 'min_ms': None, 'max_ms': None, 'last_ms': []},
+    'route': {'count': 0, 'sum_ms': 0.0, 'min_ms': None, 'max_ms': None, 'last_ms': []},
+}
+
+def _record_latency(kind: str, ms: float) -> None:
+    try:
+        m = METRICS.setdefault(kind, {'count': 0, 'sum_ms': 0.0, 'min_ms': None, 'max_ms': None, 'last_ms': []})
+        m['count'] += 1
+        m['sum_ms'] += float(ms)
+        m['min_ms'] = float(ms) if (m['min_ms'] is None) else float(min(m['min_ms'], ms))
+        m['max_ms'] = float(ms) if (m['max_ms'] is None) else float(max(m['max_ms'], ms))
+        lst = m['last_ms']
+        lst.append(float(ms))
+        # Keep last 50 samples
+        if len(lst) > 50:
+            del lst[0:len(lst)-50]
+    except Exception:
+        pass
+
+# Latency padding (keep total response within a target window)
+def _latency_pad_enabled() -> bool:
+    try:
+        return os.getenv('LATENCY_PAD_ENABLE', '1') == '1'
+    except Exception:
+        return True
+
+def _latency_pad_bounds() -> tuple[float, float]:
+    try:
+        lo = float(os.getenv('LATENCY_MIN_S', '2.0'))
+        hi = float(os.getenv('LATENCY_MAX_S', '3.5'))
+    except Exception:
+        lo, hi = 2.0, 3.5
+    if hi < lo:
+        lo, hi = 2.0, 3.5
+    return lo, hi
+
+def _maybe_sleep_to_target(t0: float) -> None:
+    if not _latency_pad_enabled():
+        return
+    try:
+        lo, hi = _latency_pad_bounds()
+        target = random.uniform(lo, hi)
+        elapsed = time.perf_counter() - t0
+        if elapsed < target:
+            time.sleep(target - elapsed)
+    except Exception:
+        pass
+
 # Precompiled regex and constants for faster extraction
 ROUTE_PATTERN = re.compile(r'from\s+([A-Za-z\s,]+?)\s+to\s+([A-Za-z\s,]+)', re.IGNORECASE)
+# Alternate pattern to catch '<origin> to <destination>' without leading 'from'
+ALT_ROUTE_PATTERN = re.compile(r'^\s*([A-Za-z][A-Za-z\s,]+?)\s+to\s+([A-Za-z][A-Za-z\s,]+?)\b', re.IGNORECASE)
 NAME_PATTERNS = [
     # Quoted company names after verbs or keywords (case-insensitive)
     re.compile(r'(?:analyze|evaluate|check|assess|supplier|vendor|company)\s+"([^"]+)"', re.IGNORECASE),
@@ -181,7 +234,7 @@ def detect_small_talk(message: str) -> Optional[Dict[str, str]]:
             return {'intent': intent}
 
     # Helper to avoid small-talk if the message clearly requests analysis
-    if re.search(r'(analy[sz]e|evaluate|assessment|risk|route|from\s+.+\s+to\s+|supplier|shipping)', msg, re.IGNORECASE):
+    if re.search(r'(analy[sz]e|evaluate|assessment|risk|route|from\s+.+\s+to\s+|[A-Za-z].+\s+to\s+[A-Za-z].+|supplier|shipping|shipment)', msg, re.IGNORECASE):
         return None
 
     # Very short messages likely small talk; test both raw and collapsed
@@ -213,7 +266,7 @@ def is_followup_like(message: str) -> bool:
     if not msg:
         return False
     # If message explicitly asks for a new analysis, don't treat as follow-up
-    if re.search(r'(analy[sz]e|evaluate|assessment|risk|route|from\s+.+\s+to\s+|supplier|shipping)', msg, re.IGNORECASE):
+    if re.search(r'(analy[sz]e|evaluate|assessment|risk|route|from\s+.+\s+to\s+|[A-Za-z].+\s+to\s+[A-Za-z].+|supplier|shipping|shipment)', msg, re.IGNORECASE):
         return False
     return bool(FOLLOWUP_PATTERN.search(msg))
 
@@ -333,6 +386,7 @@ except Exception:
 project_root = Path(__file__).parent
 sys.path.append(str(project_root / "src"))
 sys.path.append(str(project_root))
+sys.path.append(str(project_root / "scripts"))
 
 # Optional: load .env if present
 try:
@@ -348,6 +402,230 @@ except Exception:
     compute_realtime_features = None
     RealtimeConfig = None
 
+# Route-aware risk helpers (reuse earlier scripts)
+try:
+    # route weather aggregator
+    from route_utils import route_weather_risk  # type: ignore
+    # news weighting, marine and GDACS hazard scoring from our script
+    import predict_route_risk as route_mod  # type: ignore
+    _route_helpers_ok = True
+except Exception:
+    route_weather_risk = None  # type: ignore
+    route_mod = None  # type: ignore
+    _route_helpers_ok = False
+
+# Lightweight coordinate inference for common origins/destinations to enable route runs from chat
+# Extend as needed; matches by substring (case-insensitive)
+PLACE_COORDS = [
+    {"match": ["chennai"], "name": "Chennai, India", "lat": 13.0827, "lon": 80.2707, "country": "India"},
+    {"match": ["mumbai", "bombay"], "name": "Mumbai, India", "lat": 19.0760, "lon": 72.8777, "country": "India"},
+    {"match": ["singapore"], "name": "Singapore", "lat": 1.3521, "lon": 103.8198, "country": "Singapore"},
+    {"match": ["tokyo", "japan"], "name": "Tokyo, Japan", "lat": 35.6762, "lon": 139.6503, "country": "Japan"},
+    {"match": ["shanghai"], "name": "Shanghai, China", "lat": 31.2304, "lon": 121.4737, "country": "China"},
+    {"match": ["hamburg"], "name": "Hamburg, Germany", "lat": 53.5511, "lon": 9.9937, "country": "Germany"},
+    {"match": ["los angeles", "la, usa", "la usa"], "name": "Los Angeles, USA", "lat": 34.0522, "lon": -118.2437, "country": "USA"},
+    # Russia often maps to Vladivostok for maritime routes in this demo
+    {"match": ["vladivostok", "russia"], "name": "Vladivostok, Russia", "lat": 43.1155, "lon": 131.8855, "country": "Russia"},
+]
+
+def _infer_place_coords(label: str) -> Optional[dict]:
+    if not label:
+        return None
+    low = label.lower().strip()
+    for item in PLACE_COORDS:
+        for tok in item["match"]:
+            if tok in low:
+                return item
+    # Try simple ", Country" suffix parsing
+    parts = [p.strip() for p in label.split(",")]
+    if parts and len(parts[-1]) > 1:
+        country = parts[-1]
+        for item in PLACE_COORDS:
+            if item.get("country", "").lower() == country.lower():
+                return item
+    return None
+
+def _clean_place_label(text: str) -> str:
+    """Remove trailing qualifiers like 'shipment', questions, commas, etc."""
+    if not isinstance(text, str):
+        return ''
+    s = text.strip()
+    # Split on common trailing fragments
+    for sep in [',', '?', '|', ';']:
+        if sep in s:
+            s = s.split(sep)[0]
+    # Remove trailing words often following destinations
+    lowers = s.lower()
+    for token in [' shipment', ' shipments', ' cargo', ' risk', ' risks', ' concerns', ' what', ' which', ' that']:
+        idx = lowers.find(token)
+        if idx != -1:
+            s = s[:idx]
+            break
+    return s.strip()
+
+def _compute_route_signals(start_lat: float, start_lon: float, end_lat: float, end_lon: float,
+                           spacing_km: float = 400.0, days: int = 1, fast: bool = False) -> dict:
+    """Compute route weather, news, marine, and GDACS hazard signals like the CLI.
+    Returns a dict with fields: route, news, marine, hazards, payload_features.
+    """
+    if not _route_helpers_ok or route_weather_risk is None or route_mod is None:
+        return {}
+    # 1) Weather along route
+    route_res = route_weather_risk((start_lat, start_lon), (end_lat, end_lon), spacing_km, days)
+    weather_avg = float(route_res.get('average_risk', 0.0))
+    weather_max = float(route_res.get('max_risk', weather_avg))
+    distance_km = float(route_res.get('distance_km', 0.0))
+    wp_count = int(route_res.get('waypoint_count', 0))
+    details = route_res.get('details', []) if isinstance(route_res, dict) else []
+    waypoints = [(d.get('lat'), d.get('lon')) for d in details if isinstance(d, dict)]
+
+    # 2) Region-weighted news via NewsAPI (uses NEWSAPI_KEY if set)
+    # In fast mode, skip to save time and avoid long external calls
+    if not fast:
+        try:
+            # Keep this light for latency; smaller page size
+            region_news = route_mod._weighted_route_news_risk(waypoints, from_days=5, page_size=6)  # type: ignore[attr-defined]
+        except Exception:
+            region_news = {"regions": [], "weighted_risk": 0.0, "by_region": {}}
+    else:
+        region_news = {"regions": [], "weighted_risk": 0.0, "by_region": {}}
+    news_risk = float(region_news.get('weighted_risk', 0.0))
+
+    # 3) Stormglass marine risk at endpoints (uses STORMGLASS_API_KEY)
+    marine_vals: list[float] = []
+    marine_risk = None
+    if not fast:
+        for lat, lon in [(start_lat, start_lon), (end_lat, end_lon)]:
+            try:
+                mr = route_mod._stormglass_marine_risk(lat, lon)  # type: ignore[attr-defined]
+            except Exception:
+                mr = None
+            if mr is not None:
+                marine_vals.append(float(mr))
+        marine_risk = float(sum(marine_vals)/len(marine_vals)) if marine_vals else None
+    if marine_risk is not None:
+        weather_avg = float(round(0.7 * weather_avg + 0.3 * marine_risk, 2))
+
+    # 4) GDACS hazards near route (no key)
+    if not fast:
+        try:
+            hazards = route_mod._gdacs_hazard_risk(waypoints, lookback_days=7)  # type: ignore[attr-defined]
+        except Exception:
+            hazards = {"hazard_risk": 0.0, "matches": []}
+    else:
+        hazards = {"hazard_risk": 0.0, "matches": []}
+    hazard_risk = float(hazards.get('hazard_risk', 0.0))
+    if hazard_risk > 0:
+        weather_avg = float(min(100.0, round(weather_avg + hazard_risk, 2)))
+
+    payload_features = {
+        'geopolitical_risk': news_risk,
+        'weather_risk': weather_avg,
+        'route_max_weather_risk': weather_max,
+        'route_distance_km': distance_km,
+        'route_waypoint_count': float(wp_count),
+    }
+    return {
+        'route': {
+            'waypoint_count': wp_count,
+            'weather_risk_avg': weather_avg,
+            'weather_risk_max': weather_max,
+            'distance_km': distance_km,
+        },
+        'news': region_news,
+        'marine': {'stormglass_risk': marine_risk},
+        'hazards': hazards,
+        'payload_features': payload_features,
+    }
+
+def _haversine_km_fallback(a: tuple[float, float], b: tuple[float, float]) -> float:
+    R = 6371.0
+    lat1 = math.radians(a[0]); lon1 = math.radians(a[1])
+    lat2 = math.radians(b[0]); lon2 = math.radians(b[1])
+    dlat = lat2 - lat1; dlon = lon2 - lon1
+    h = math.sin(dlat/2)**2 + math.cos(lat1)*math.cos(lat2)*math.sin(dlon/2)**2
+    return 2 * R * math.asin(min(1.0, math.sqrt(h)))
+
+def _quick_route_fallback(start_lat: float, start_lon: float, end_lat: float, end_lon: float, spacing_km: float) -> dict:
+    """No-network fallback: distance + rough waypoint count; neutral risks."""
+    dist = float(round(_haversine_km_fallback((start_lat, start_lon), (end_lat, end_lon)), 2))
+    wp = max(2, int(dist // spacing_km) + 1)
+    # Neutral heuristics when live calls are slow/unavailable
+    payload_features = {
+        'geopolitical_risk': 10.0,
+        'weather_risk': 15.0,
+        'route_max_weather_risk': 20.0,
+        'route_distance_km': dist,
+        'route_waypoint_count': float(wp),
+    }
+    return {
+        'route': {
+            'waypoint_count': wp,
+            'weather_risk_avg': payload_features['weather_risk'],
+            'weather_risk_max': payload_features['route_max_weather_risk'],
+            'distance_km': dist,
+        },
+        'news': {'regions': [], 'by_region': {}, 'weighted_risk': payload_features['geopolitical_risk']},
+        'marine': {'stormglass_risk': None},
+        'hazards': {'hazard_risk': 0.0, 'matches': []},
+        'payload_features': payload_features,
+        'fallback': True,
+    }
+
+_ROUTE_SIG_CACHE: Dict[str, Dict[str, Any]] = {}
+_ROUTE_SIG_TTL_S = 600  # 10 minutes
+
+def _route_sig_cache_key(a: tuple[float, float], b: tuple[float, float], spacing: float, days: int = 1) -> str:
+    def _r(x: float) -> float:
+        return round(float(x), 2)
+    return f"{_r(a[0])},{_r(a[1])}->{_r(b[0])},{_r(b[1])}|{int(spacing)}|{int(days)}"
+
+def _route_sig_cache_get(key: str) -> Optional[dict]:
+    try:
+        item = _ROUTE_SIG_CACHE.get(key)
+        if not item:
+            return None
+        if (time.time() - item['t']) > _ROUTE_SIG_TTL_S:
+            _ROUTE_SIG_CACHE.pop(key, None)
+            return None
+        return item['v']
+    except Exception:
+        return None
+
+def _route_sig_cache_set(key: str, value: dict) -> None:
+    try:
+        _ROUTE_SIG_CACHE[key] = {'t': time.time(), 'v': value}
+    except Exception:
+        pass
+
+def _compute_route_signals_capped(start_lat: float, start_lon: float, end_lat: float, end_lon: float, fast: bool) -> dict:
+    """Run route signals with a strict wall-clock cap. Falls back to heuristic if deadline exceeded."""
+    spacing = 4000.0 if fast else 450.0
+    # Allow env override; aim for 2–5s total
+    try:
+        deadline_s = float(os.getenv('ROUTE_FAST_DEADLINE_S', '2')) if fast else float(os.getenv('ROUTE_FULL_DEADLINE_S', '5'))
+    except Exception:
+        deadline_s = 2.0 if fast else 5.0
+    cache_key = _route_sig_cache_key((start_lat, start_lon), (end_lat, end_lon), spacing, 1)
+    cached = _route_sig_cache_get(cache_key)
+    if isinstance(cached, dict):
+        return dict(cached)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(_compute_route_signals, start_lat, start_lon, end_lat, end_lon, spacing_km=spacing, fast=fast)
+        try:
+            res = fut.result(timeout=deadline_s)
+            if isinstance(res, dict):
+                _route_sig_cache_set(cache_key, res)
+            return res
+        except Exception:
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+            fb = _quick_route_fallback(start_lat, start_lon, end_lat, end_lon, spacing_km=spacing)
+            _route_sig_cache_set(cache_key, fb)
+            return fb
+
 # Basic pages
 @app.route('/', endpoint='index')
 def root_index():
@@ -361,6 +639,11 @@ def root_index():
 @app.route('/chatbot')
 def chatbot_page():
     return render_template('chatbot.html')
+
+@app.route('/route')
+def route_page():
+    """Simple UI to run route-aware risk prediction (uses /api/route_predict)."""
+    return render_template('route.html')
 
 # Import prediction helper
 try:
@@ -595,16 +878,25 @@ def extract_route_info(message):
     Returns a dictionary with route details if a route is detected, otherwise None.
     """
     # Example: "Analyze shipping risk from Chennai, India to Tokyo, Japan"
-    match = ROUTE_PATTERN.search(message)
-    if match:
-        origin = match.group(1).strip()
-        destination = match.group(2).strip()
-        
+    try:
+        # Support both 'from A to B' and 'A to B'
+        match = ROUTE_PATTERN.search(message) or ALT_ROUTE_PATTERN.search(message)
+        if not match:
+            return None
+        origin = _clean_place_label(match.group(1).strip())
+        destination = _clean_place_label(match.group(2).strip())
+        o_place = _infer_place_coords(origin)
+        d_place = _infer_place_coords(destination)
+        # Default to provided strings if inference misses
+        o_country = (o_place or {}).get('country') or (origin.split(',')[-1].strip() if ',' in origin else 'Multi-Country')
+        d_country = (d_place or {}).get('country') or (destination.split(',')[-1].strip() if ',' in destination else 'Multi-Country')
+
         # Generate basic supplier data for route-based analysis
         supplier_data = {
             'supplier_id': generate_supplier_id(),
             'supplier_name': 'Route Shipping Analysis',
-            'country': 'Multi-Country',
+            # Set country to origin country to avoid "Multi-Country" fallback in model encoders
+            'country': o_country,
             'supplier_tier': 'Tier_2',
             'financial_health_score': 75.0,
             'delivery_performance': 70.0,
@@ -615,18 +907,24 @@ def extract_route_info(message):
             'lead_time_days': 35.0,
             'inventory_turnover': 6.0
         }
-        
+
         return {
             'success': True,
             'data': supplier_data,
             'route_metadata': {
                 'route_detected': True,
-                'origin': origin,
-                'destination': destination
+                'origin': (o_place or {}).get('name') or origin,
+                'destination': (d_place or {}).get('name') or destination,
+                'origin_coords': {'lat': (o_place or {}).get('lat'), 'lon': (o_place or {}).get('lon')},
+                'destination_coords': {'lat': (d_place or {}).get('lat'), 'lon': (d_place or {}).get('lon')},
+                'origin_country': o_country,
+                'destination_country': d_country,
+                'primary_shipping_mode': 'Sea',
             },
-            'analysis_type': 'route_analysis'
+            'analysis_type': 'route_risk_analysis'
         }
-    return None
+    except Exception:
+        return None
 
 def extract_real_world_shipping_info(message):
     """
@@ -635,12 +933,16 @@ def extract_real_world_shipping_info(message):
     """
     try:
         # Check for route-based analysis first
-        route_match = ROUTE_PATTERN.search(message)
+        route_match = ROUTE_PATTERN.search(message) or ALT_ROUTE_PATTERN.search(message)
         origin = None
         destination = None
+        o_place = None
+        d_place = None
         if route_match:
-            origin = route_match.group(1).strip()
-            destination = route_match.group(2).strip()
+            origin = _clean_place_label(route_match.group(1).strip())
+            destination = _clean_place_label(route_match.group(2).strip())
+            o_place = _infer_place_coords(origin)
+            d_place = _infer_place_coords(destination)
         
         # Extract company name with enhanced patterns
         company_name = None
@@ -683,8 +985,9 @@ def extract_real_world_shipping_info(message):
                 # Create basic supplier data
                 supplier_data = {
                     'supplier_id': generate_supplier_id(),
-                    'supplier_name': company_name or 'Unknown Company',
-                    'country': 'USA',
+                    'supplier_name': (company_name or ('Route Shipping Analysis' if route_match else 'Unknown Company')),
+                    # If route present, prefer origin country; else default
+                    'country': ((o_place or {}).get('country') if route_match else 'USA') or 'USA',
                     'supplier_tier': 'Tier_2',
                     'financial_health_score': 60.0,
                     'delivery_performance': 75.0,
@@ -719,10 +1022,24 @@ def extract_real_world_shipping_info(message):
             supplier_data['lead_time_days'] = max(5.0, min(120.0, supplier_data['lead_time_days']))
             supplier_data['delivery_performance'] = max(10.0, min(100.0, supplier_data['delivery_performance']))
             
+            # Resolve countries and friendly labels
+            o_country = (o_place or {}).get('country') or (origin.split(',')[-1].strip() if ',' in origin else 'Multi-Country')
+            d_country = (d_place or {}).get('country') or (destination.split(',')[-1].strip() if ',' in destination else 'Multi-Country')
+            # Ensure supplier country reflects origin for encoding
+            if isinstance(supplier_data, dict):
+                supplier_data['country'] = o_country
+                # Use a clear route label for name when no real company
+                if supplier_data.get('supplier_name') in (None, '', 'Unknown Company'):
+                    supplier_data['supplier_name'] = 'Route Shipping Analysis'
             route_metadata = {
                 'route_detected': True,
-                'origin': origin,
-                'destination': destination,
+                'origin': (o_place or {}).get('name') or origin,
+                'destination': (d_place or {}).get('name') or destination,
+                'origin_coords': {'lat': (o_place or {}).get('lat'), 'lon': (o_place or {}).get('lon')},
+                'destination_coords': {'lat': (d_place or {}).get('lat'), 'lon': (d_place or {}).get('lon')},
+                'origin_country': o_country,
+                'destination_country': d_country,
+                'primary_shipping_mode': 'Sea',
                 'adjustments_applied': route_adjustments
             }
         
@@ -730,7 +1047,7 @@ def extract_real_world_shipping_info(message):
             'success': True,
             'data': supplier_data,
             'route_metadata': route_metadata,
-            'analysis_type': 'route_analysis' if route_metadata else 'supplier_analysis',
+            'analysis_type': 'route_risk_analysis' if route_metadata else 'supplier_analysis',
             'extracted_info': {
                 'company': supplier_data['supplier_name'],
                 'location': supplier_data['country'],
@@ -755,6 +1072,11 @@ def extract_supplier_info(message):
         route_info = extract_route_info(message)
         if route_info:
             return route_info
+        # Try alternate pattern quickly to avoid misclassification
+        if ALT_ROUTE_PATTERN.search(message):
+            alt = extract_route_info(message)
+            if alt:
+                return alt
         
         # Standard supplier analysis
         # Initialize with defaults
@@ -1166,6 +1488,30 @@ def compose_human_reply(
             origin = route_metadata.get('origin', 'Origin')
             destination = route_metadata.get('destination', 'Destination')
             intro = f"{lead}{origin} → {destination} looks {category.lower()} risk (score {score}/100)."
+            # If signals were computed, append a compact summary (CLI-style)
+            try:
+                sig = route_metadata.get('signals') if isinstance(route_metadata, dict) else None
+                if isinstance(sig, dict):
+                    # Prepare a concise 3-4 bullet reasoning snapshot
+                    bullets = []
+                    rt = sig.get('route') or {}
+                    nws = sig.get('news') or {}
+                    mr = (sig.get('marine') or {}).get('stormglass_risk')
+                    hz = (sig.get('hazards') or {}).get('hazard_risk')
+                    regions = ', '.join(nws.get('regions', []) or [])
+                    by_reg = nws.get('by_region', {}) or {}
+                    br_parts = ', '.join([f"{k}: {v}" for k, v in by_reg.items()])
+                    # Keep at most 4 compact bullets
+                    bullets.append(f"- Distance ≈ {rt.get('distance_km','—')} km; waypoints {rt.get('waypoint_count','—')}")
+                    bullets.append(f"- Weather avg/max: {rt.get('weather_risk_avg','—')} / {rt.get('weather_risk_max','—')}")
+                    bullets.append(f"- News weighted: {nws.get('weighted_risk', nws.get('weighted_geopolitical_risk','—'))}; regions: {regions or '—'}")
+                    if mr is not None:
+                        bullets.append(f"- Marine: {mr}")
+                    if hz is not None:
+                        bullets.append(f"- Hazards: {hz}")
+                    intro += "\n" + "\n".join(bullets[:4])
+            except Exception:
+                pass
         else:
             name = supplier_data.get('supplier_name', 'this supplier')
             location = supplier_data.get('country')
@@ -1622,8 +1968,8 @@ def chat_analyze():
             return jsonify({'success': False, 'error': 'No message provided'}), 400
 
         message = data['message'].strip()
-        # Fast mode can be toggled per-request to minimize latency
-        fast = bool(data.get('fast'))
+        # Fast mode default ON for snappy UX; can be disabled via fast=false
+        fast = True if data.get('fast') is None else bool(data.get('fast'))
         history = data.get('history') or []
         try:
             turn_index = len([h for h in history if isinstance(h, dict) and h.get('type') in ('user', 'assistant')])
@@ -1640,7 +1986,7 @@ def chat_analyze():
         # Environment variable: THINK_DELAY_MS (e.g., 0, 2500, 3500). Default 0.
         # Per-request: data.think_ms takes precedence if provided.
         try:
-            default_think_ms = int(os.getenv('THINK_DELAY_MS', '10000'))
+            default_think_ms = int(os.getenv('THINK_DELAY_MS', '0'))
         except Exception:
             default_think_ms = 0
         req_think_ms = 0
@@ -1955,6 +2301,7 @@ def chat_analyze():
                 _save_session_to_disk(session_id, session)
             except Exception:
                 pass
+            _maybe_sleep_to_target(t0)
             return jsonify(minimal)
 
     # Prefer centralized service
@@ -1976,6 +2323,19 @@ def chat_analyze():
         supplier_data = extracted['data']
         route_metadata = extracted.get('route_metadata')
         analysis_type = extracted.get('analysis_type', 'supplier_analysis')
+
+        # If route analysis, compute route signals upfront so the same features go into the model
+        route_signals = None
+        if analysis_type == 'route_risk_analysis' and _route_helpers_ok:
+            # Try to get coordinates from inferred places; if missing, skip signals
+            oc = (route_metadata or {}).get('origin_coords') or {}
+            dc = (route_metadata or {}).get('destination_coords') or {}
+            try:
+                if isinstance(oc.get('lat'), (int, float)) and isinstance(oc.get('lon'), (int, float)) and \
+                   isinstance(dc.get('lat'), (int, float)) and isinstance(dc.get('lon'), (int, float)):
+                    route_signals = _compute_route_signals_capped(float(oc['lat']), float(oc['lon']), float(dc['lat']), float(dc['lon']), fast)
+            except Exception:
+                route_signals = None
 
         # If remember=true and this looks like a follow-up, use current_context to fill missing details
         if remember and is_followup_like(message):
@@ -2019,7 +2379,7 @@ def chat_analyze():
         # Memory merge: fill missing from last context
         memory_used = False
         memory_fields = []
-        if remember and is_followup_like(message) and session.get('last_supplier_data') and isinstance(supplier_data, dict):
+        if remember and is_followup_like(message) and session.get('last_supplier_data') and isinstance(supplier_data, dict) and analysis_type != 'route_risk_analysis':
             supplier_data, filled = _merge_with_memory(supplier_data, session.get('last_supplier_data'))
             if filled:
                 memory_used = True
@@ -2036,6 +2396,18 @@ def chat_analyze():
         except Exception:
             pass
 
+        # If we computed route signals, project them into supplier_data using model feature names
+        if route_signals and isinstance(route_signals.get('payload_features'), dict):
+            pf = route_signals['payload_features']
+            # Map into supplier_data using model keys
+            supplier_data = dict(supplier_data) | {
+                'geopolitical_risk': pf.get('geopolitical_risk', supplier_data.get('geopolitical_risk', 3.0)),
+                'weather_risk': pf.get('weather_risk', supplier_data.get('weather_impact_score', 3.0)),
+                'route_max_weather_risk': pf.get('route_max_weather_risk', 0.0),
+                'route_distance_km': pf.get('route_distance_km', 0.0),
+                'route_waypoint_count': pf.get('route_waypoint_count', 0.0),
+            }
+
         validation = predictor.validate_input_data(supplier_data)
         if not validation['valid']:
             return jsonify({'success': False, 'error': 'Data validation failed', 'validation_errors': validation['errors']}), 400
@@ -2044,6 +2416,9 @@ def chat_analyze():
         try:
             enable_rt = os.getenv('REALTIME_ENABLE', '0') == '1'
         except Exception:
+            enable_rt = False
+        # For fast route analyses, skip realtime enrichment entirely to keep latency bounded
+        if analysis_type == 'route_risk_analysis' and fast:
             enable_rt = False
         # Per-request override to turn live calls on when enabled globally
         use_live = bool(data.get('use_live', False))
@@ -2129,6 +2504,19 @@ def chat_analyze():
             else:
                 prediction_result = predictor.predict_from_dict(enriched_supplier_data)
 
+        # Simple dynamic-range widening for presentation: non-linear scaling + small bump from spread
+        try:
+            _raw_score = float(prediction_result.get('risk_score', 0))
+            _scaled = min(100.0, max(0.0, (100.0 * ((max(0.0, _raw_score) / 100.0) ** 0.9))))
+            if analysis_type == 'route_risk_analysis' and isinstance(route_signals, dict):
+                rt = (route_signals.get('route') or {})
+                spread = abs(float(rt.get('weather_risk_max') or 0) - float(rt.get('weather_risk_avg') or 0))
+                bump = min(3.0, spread * 0.05)
+                _scaled = min(100.0, _scaled + bump)
+            prediction_result = dict(prediction_result) | {'risk_score': _scaled}
+        except Exception:
+            pass
+
         # Cache fast prediction
         if fast and fp not in _PREDICTION_CACHE:
             _PREDICTION_CACHE[fp] = prediction_result
@@ -2136,16 +2524,23 @@ def chat_analyze():
         t_predict_end = time.perf_counter()
 
         # Apply optional thinking delay late in the pipeline to reflect total contemplation
-        if applied_think_ms > 0:
+        # Cap think time for fast and/or route analyses to avoid client timeouts
+        think_ms_effective = int(applied_think_ms or 0)
+        if fast:
+            think_ms_effective = min(think_ms_effective, 200)
+        if analysis_type == 'route_risk_analysis':
+            think_ms_effective = min(think_ms_effective, 400)
+        if think_ms_effective > 0:
             try:
-                time.sleep(applied_think_ms / 1000.0)
+                time.sleep(think_ms_effective / 1000.0)
             except Exception:
                 pass
 
-        # In fast mode, skip heavy enhanced response and return minimal payload
+    # In fast mode, skip heavy enhanced response and return minimal payload
         if fast:
             t1 = time.perf_counter()
             latency_ms = int((t1 - t0) * 1000)
+            _record_latency('chat', latency_ms)
             # Tailor by message keywords
             kw = extract_context_keywords(message)
             rme = compute_risk_management_estimate(kw, float(prediction_result.get('risk_score', 0)), prediction_result.get('risk_category', 'Medium'))
@@ -2165,6 +2560,13 @@ def chat_analyze():
             # Suggest upgrading to full when warranted
             risk_cat = prediction_result.get('risk_category', 'Medium')
             full_recommended = bool(risk_cat == 'High' or ('geopolitical' in kw) or ('compliance' in kw) or ('financial' in kw))
+            # Attach route signals (if any) so the UI can render the detailed route output
+            _rm = route_metadata or {}
+            if route_signals:
+                try:
+                    _rm = {**_rm, 'signals': route_signals}
+                except Exception:
+                    pass
             minimal = {
                 'success': True,
                 'fast': True,
@@ -2177,7 +2579,7 @@ def chat_analyze():
                     enriched_supplier_data,
                     prediction_result,
                     analysis_type=analysis_type,
-                    route_metadata=route_metadata,
+                    route_metadata=_rm,
                     turn_index=turn_index,
                     keywords=kw,
                     rme=rme,
@@ -2188,6 +2590,7 @@ def chat_analyze():
                     'action_plan': compact_plan,
                     'timeline': compact_timeline,
                 },
+                'route_signals': route_signals,
                 'full_recommended': full_recommended,
                 'applied_think_ms': applied_think_ms,
                 'thinking': {
@@ -2257,7 +2660,7 @@ def chat_analyze():
             enriched_supplier_data,
             prediction_result,
             message,
-            route_metadata=route_metadata,
+            route_metadata=(route_metadata or {}) | ({'signals': route_signals} if route_signals else {}),
             analysis_type=analysis_type,
             extracted_info=extracted.get('extracted_info') if isinstance(extracted, dict) else None,
             turn_index=turn_index,
@@ -2266,6 +2669,7 @@ def chat_analyze():
             enhanced.setdefault('success', True)
             # Attach timing for observability
             enhanced['latency_ms'] = int((time.perf_counter() - t0) * 1000)
+            _record_latency('chat', float(enhanced['latency_ms']))
             enhanced['applied_think_ms'] = applied_think_ms
             enhanced['request_message'] = message
             enhanced['thinking'] = {
@@ -2324,6 +2728,7 @@ def chat_analyze():
             _save_session_to_disk(session_id, session)
         except Exception:
             pass
+        _maybe_sleep_to_target(t0)
         return jsonify(enhanced)
     except Exception as e:
         logger.error(f"Chat endpoint error: {e}")
@@ -2339,6 +2744,25 @@ def health_check():
         'message': 'Supply Chain Risk Prediction API is running'
     })
 
+@app.route('/api/metrics', methods=['GET'])
+def metrics():
+    try:
+        out = {}
+        for k, v in METRICS.items():
+            cnt = int(v.get('count') or 0)
+            s = float(v.get('sum_ms') or 0.0)
+            avg = (s / cnt) if cnt > 0 else 0.0
+            out[k] = {
+                'count': cnt,
+                'avg_ms': round(avg, 1),
+                'min_ms': v.get('min_ms'),
+                'max_ms': v.get('max_ms'),
+                'last_ms': v.get('last_ms', [])[-10:],
+            }
+        return jsonify({'success': True, 'metrics': out})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
 @app.route('/api/session/summary', methods=['POST'])
 def session_summary():
     try:
@@ -2350,6 +2774,110 @@ def session_summary():
         return jsonify({'success': True, 'session_id': session_id, 'summary': summarize_session(sess)})
     except Exception as e:
         logger.error(f"Session summary error: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/route_predict', methods=['POST'])
+def route_predict():
+    """Route-aware risk prediction using weather along route, region-weighted news, Stormglass marine risk, and GDACS hazards.
+
+    Expected JSON payload (required):
+    {
+      "start_lat": float,
+      "start_lon": float,
+      "end_lat": float,
+      "end_lon": float,
+      // optional
+      "spacing_km": 250,
+      "days": 1,
+      // optional supplier context
+      "supplier_name": "Route Shipment", "country": "India", "supplier_tier": "Tier 1",
+      "annual_volume": 2000000, "delivery_performance": 85.0, "quality_score": 90.0,
+      "financial_health": 78.0, "lead_time": 18.0, "price_volatility": 7.0
+    }
+    """
+    try:
+        t0 = time.perf_counter()
+        if not predictor:
+            return jsonify({'success': False, 'error': 'Prediction system not initialized'}), 500
+        if not _route_helpers_ok:
+            return jsonify({'success': False, 'error': 'Route helper modules not available'}), 500
+
+        data = request.get_json() or {}
+        try:
+            start_lat = float(data.get('start_lat'))
+            start_lon = float(data.get('start_lon'))
+            end_lat = float(data.get('end_lat'))
+            end_lon = float(data.get('end_lon'))
+        except Exception:
+            return jsonify({'success': False, 'error': 'start_lat/start_lon/end_lat/end_lon are required floats'}), 400
+
+        # Fast/capped pipeline for snappy response
+        try:
+            fast = bool(data.get('fast', True))
+        except Exception:
+            fast = True
+        res = _compute_route_signals_capped(start_lat, start_lon, end_lat, end_lon, fast=fast)
+        route_block = res.get('route') if isinstance(res, dict) else {}
+        news_block = res.get('news') if isinstance(res, dict) else {}
+        marine_block = res.get('marine') if isinstance(res, dict) else {}
+        hazards = res.get('hazards') if isinstance(res, dict) else {}
+        weather_risk = float(route_block.get('weather_risk_avg', 0.0) or 0.0)
+        route_max = float(route_block.get('weather_risk_max', weather_risk) or 0.0)
+        route_distance = float(route_block.get('distance_km', 0.0) or 0.0)
+        route_wp = int(route_block.get('waypoint_count', 0) or 0)
+        news_geo_risk = float(news_block.get('weighted_risk', news_block.get('weighted_geopolitical_risk', 0.0)) or 0.0)
+        marine_risk = marine_block.get('stormglass_risk') if isinstance(marine_block, dict) else None
+
+        # 5) Build payload for the model
+        payload: Dict[str, Any] = {
+            'supplier_name': data.get('supplier_name', 'Route Shipment'),
+            'country': data.get('country', 'India'),
+            'supplier_tier': data.get('supplier_tier', 'Tier 1'),
+            'annual_volume': float(data.get('annual_volume', 2_000_000)),
+            'delivery_performance': float(data.get('delivery_performance', 85.0)),
+            'quality_score': float(data.get('quality_score', 90.0)),
+            'financial_health': float(data.get('financial_health', 78.0)),
+            'geopolitical_risk': news_geo_risk,
+            'weather_risk': weather_risk,
+            'route_max_weather_risk': route_max,
+            'route_distance_km': route_distance,
+            'route_waypoint_count': float(route_wp),
+            'lead_time': float(data.get('lead_time', 18.0)),
+            'price_volatility': float(data.get('price_volatility', 7.0)),
+        }
+
+        pred = predictor.predict_from_dict(payload)
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        _record_latency('route', float(latency_ms))
+
+        _maybe_sleep_to_target(t0)
+        return jsonify({
+            'success': True,
+            'route': {
+                'start': {'lat': start_lat, 'lon': start_lon},
+                'end': {'lat': end_lat, 'lon': end_lon},
+                'waypoint_count': route_wp,
+                'weather_risk_avg': weather_risk,
+                'weather_risk_max': route_max,
+                'distance_km': route_distance,
+            },
+            'news': {
+                'regions': news_block.get('regions', []),
+                'by_region': news_block.get('by_region', {}),
+                'weighted_geopolitical_risk': news_geo_risk,
+            },
+            'marine': {
+                'stormglass_risk': marine_risk,
+            },
+            'hazards': hazards,
+            'input': payload,
+            'result': pred,
+            'fast': fast,
+            'latency_ms': latency_ms,
+        })
+    except Exception as e:
+        logger.error(f"Route prediction error: {e}")
+        logger.error(traceback.format_exc())
         return jsonify({'success': False, 'error': str(e)}), 500
 
 @app.route('/api/predict', methods=['POST'])

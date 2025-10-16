@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Route Risk Prediction</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body>
+  <div class="container py-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+      <h3>Route Risk Prediction</h3>
+      <div>
+        <a class="btn btn-outline-primary" href="/">Dashboard</a>
+        <a class="btn btn-outline-secondary" href="/chatbot">Chat</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body">
+        <form id="routeForm" class="row g-3">
+          <div class="col-md-3">
+            <label class="form-label">Start Latitude</label>
+            <input type="number" step="0.0001" class="form-control" name="start_lat" placeholder="13.0827" required>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Start Longitude</label>
+            <input type="number" step="0.0001" class="form-control" name="start_lon" placeholder="80.2707" required>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">End Latitude</label>
+            <input type="number" step="0.0001" class="form-control" name="end_lat" placeholder="35.6762" required>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">End Longitude</label>
+            <input type="number" step="0.0001" class="form-control" name="end_lon" placeholder="139.6503" required>
+          </div>
+
+          <div class="col-md-3">
+            <label class="form-label">Waypoint Spacing (km)</label>
+            <input type="number" step="50" class="form-control" name="spacing_km" value="400">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Days Horizon</label>
+            <input type="number" class="form-control" name="days" value="1">
+          </div>
+
+          <div class="col-md-3">
+            <label class="form-label">Supplier Name</label>
+            <input class="form-control" name="supplier_name" value="Route Shipment">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Country</label>
+            <input class="form-control" name="country" value="India">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Tier</label>
+            <input class="form-control" name="supplier_tier" value="Tier 1">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Annual Volume</label>
+            <input type="number" class="form-control" name="annual_volume" value="2000000">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Delivery Performance</label>
+            <input type="number" step="0.1" class="form-control" name="delivery_performance" value="85">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Quality Score</label>
+            <input type="number" step="0.1" class="form-control" name="quality_score" value="90">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Financial Health</label>
+            <input type="number" step="0.1" class="form-control" name="financial_health" value="78">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Lead Time (days)</label>
+            <input type="number" step="1" class="form-control" name="lead_time" value="18">
+          </div>
+          <div class="col-md-3">
+            <label class="form-label">Price Volatility</label>
+            <input type="number" step="0.1" class="form-control" name="price_volatility" value="7">
+          </div>
+
+          <div class="col-12">
+            <button class="btn btn-primary" type="submit">Run Route Prediction</button>
+          </div>
+        </form>
+
+        <hr>
+        <div id="summary" class="mt-3" style="display:none">
+          <h5>Summary</h5>
+          <div id="summaryText" class="mb-2"></div>
+          <div id="byRegion" class="small text-muted"></div>
+          <hr>
+        </div>
+        <pre id="result" class="bg-light p-3" style="min-height:200px; white-space: pre-wrap;"></pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+  const form = document.getElementById('routeForm');
+  const out = document.getElementById('result');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(form).entries());
+    // Convert numeric strings
+    for (const k of ['start_lat','start_lon','end_lat','end_lon','spacing_km','days','annual_volume','delivery_performance','quality_score','financial_health','lead_time','price_volatility']){
+      if (data[k] !== undefined && data[k] !== '') data[k] = Number(data[k]);
+    }
+    out.textContent = 'Running...';
+    try {
+      const res = await fetch('/api/route_predict', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data)});
+      const json = await res.json();
+      out.textContent = JSON.stringify(json, null, 2);
+      // Pretty summary similar to CLI
+      const s = document.getElementById('summary');
+      const st = document.getElementById('summaryText');
+      const br = document.getElementById('byRegion');
+      if (json && json.success) {
+        const dist = json.route?.distance_km?.toFixed?.(2) ?? json.route?.distance_km;
+        const wp = json.route?.waypoint_count;
+        const wrA = json.route?.weather_risk_avg;
+        const wrM = json.route?.weather_risk_max;
+        const news = json.news || {};
+        const regions = (news.regions || []).join(', ');
+        const byReg = news.by_region || {};
+        const marine = json.marine?.stormglass_risk;
+        const haz = json.hazards || {};
+        const hz = (haz.hazard_risk !== undefined && haz.hazard_risk !== null) ? haz.hazard_risk : 'n/a';
+        const pred = json.result || {};
+        const cat = pred.risk_category || '—';
+        const score = (pred.risk_score !== undefined) ? Number(pred.risk_score).toFixed(2) : '—';
+        let marineTxt = marine == null ? 'null (API returned no data for those points/time; handled gracefully)' : marine.toFixed ? marine.toFixed(2) : marine;
+        st.textContent = `Route: distance ≈ ${dist} km, waypoints ${wp}\nWeather risk (avg/max): ${wrA} / ${wrM}\nNews risk (weighted): ${news.weighted_geopolitical_risk}\nRegions seen: ${regions || '—'}\nMarine (Stormglass): ${marineTxt}\nHazards (GDACS): hazard_risk ${hz}\nModel prediction: risk_score ≈ ${score} → ${cat}`;
+        // by region table
+        const parts = [];
+        for (const [k,v] of Object.entries(byReg)) parts.push(`${k}: ${v}`);
+        br.textContent = parts.length ? `By region: { ${parts.join(', ')} }` : '';
+        s.style.display = 'block';
+      } else {
+        s.style.display = 'none';
+      }
+    } catch (err) {
+      out.textContent = 'Error: ' + err;
+    }
+  });
+  </script>
+</body>
+</html>
