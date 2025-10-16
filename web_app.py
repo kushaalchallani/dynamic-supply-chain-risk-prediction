@@ -22,6 +22,8 @@ import uuid
 import math
 from typing import Optional, Dict, Any, List
 import concurrent.futures
+import requests
+from urllib.parse import quote
 
 # Import real-world data functions
 try:
@@ -101,6 +103,179 @@ def _maybe_sleep_to_target(t0: float) -> None:
     except Exception:
         pass
 
+# -------------------------
+# Knowledge store (simple file-based profiles for continuous learning)
+# -------------------------
+KNOWLEDGE_DIR = (Path(__file__).parent / 'artifacts' / 'knowledge')
+try:
+    KNOWLEDGE_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass
+
+def _slugify(key: str) -> str:
+    try:
+        safe = re.sub(r"[^a-zA-Z0-9\-_.]+", "_", key.strip())
+        return safe[:128] if len(safe) > 0 else "unknown"
+    except Exception:
+        return "unknown"
+
+def _org_dir(org: Optional[str]) -> Path:
+    if org:
+        d = KNOWLEDGE_DIR / _slugify(org)
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        return d
+    return KNOWLEDGE_DIR
+
+def _profile_path(key: str, org: Optional[str] = None) -> Path:
+    return _org_dir(org) / f"{_slugify(key)}.json"
+
+def _org_profile_path(org: str) -> Path:
+    return _org_dir(org) / "_org.json"
+
+def load_profile(key: str, org: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        p = _profile_path(key, org)
+        if p.exists():
+            with p.open('r', encoding='utf-8') as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {
+        'key': key,
+        'interactions': 0,
+        'last_seen': None,
+        'risk_scores': [],
+        'factor_counts': {},  # e.g., {'delivery': 3}
+        'actions': {
+            'effective': {},  # action_text -> count
+            'ineffective': {},
+            'recommended_counts': {}
+        }
+    }
+
+def save_profile(key: str, profile: Dict[str, Any], org: Optional[str] = None) -> None:
+    try:
+        p = _profile_path(key, org)
+        with p.open('w', encoding='utf-8') as f:
+            json.dump(profile, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def load_org_profile(org: Optional[str]) -> Dict[str, Any]:
+    if not org:
+        return {}
+    try:
+        p = _org_profile_path(org)
+        if p.exists():
+            with p.open('r', encoding='utf-8') as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {
+        'org': org,
+        'interactions': 0,
+        'last_seen': None,
+        'risk_scores': [],
+        'factor_counts': {},
+        'actions': {
+            'effective': {},
+            'ineffective': {},
+            'recommended_counts': {}
+        }
+    }
+
+def save_org_profile(org: Optional[str], profile: Dict[str, Any]) -> None:
+    if not org:
+        return
+    try:
+        p = _org_profile_path(org)
+        with p.open('w', encoding='utf-8') as f:
+            json.dump(profile, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def record_interaction(key: str, prediction_result: Dict[str, Any], org: Optional[str] = None) -> None:
+    prof = load_profile(key, org)
+    try:
+        prof['interactions'] = int(prof.get('interactions', 0)) + 1
+        prof['last_seen'] = datetime.utcnow().isoformat()
+        rs = float(prediction_result.get('risk_score', 0))
+        lst = list(prof.get('risk_scores', []))
+        lst.append(rs)
+        # Keep last 50
+        prof['risk_scores'] = lst[-50:]
+        # Tally factors if present
+        for fct in prediction_result.get('key_risk_factors', []) or []:
+            k = fct.strip().lower()
+            if not k:
+                continue
+            prof['factor_counts'][k] = int(prof['factor_counts'].get(k, 0)) + 1
+        save_profile(key, prof, org)
+    except Exception:
+        pass
+    # Update org aggregate
+    try:
+        if org:
+            orgp = load_org_profile(org)
+            orgp['interactions'] = int(orgp.get('interactions', 0)) + 1
+            orgp['last_seen'] = datetime.utcnow().isoformat()
+            lst = list(orgp.get('risk_scores', []))
+            lst.append(float(prediction_result.get('risk_score', 0)))
+            orgp['risk_scores'] = lst[-200:]
+            for fct in prediction_result.get('key_risk_factors', []) or []:
+                k = fct.strip().lower()
+                if not k:
+                    continue
+                orgp['factor_counts'][k] = int(orgp['factor_counts'].get(k, 0)) + 1
+            save_org_profile(org, orgp)
+    except Exception:
+        pass
+
+def record_action_feedback(key: str, action_text: str, outcome: str, org: Optional[str] = None) -> None:
+    prof = load_profile(key, org)
+    try:
+        actions = prof.setdefault('actions', {'effective': {}, 'ineffective': {}, 'recommended_counts': {}})
+        if outcome == 'effective':
+            actions['effective'][action_text] = int(actions['effective'].get(action_text, 0)) + 1
+        elif outcome == 'ineffective':
+            actions['ineffective'][action_text] = int(actions['ineffective'].get(action_text, 0)) + 1
+        save_profile(key, prof, org)
+    except Exception:
+        pass
+    # Update org aggregate
+    try:
+        if org:
+            orgp = load_org_profile(org)
+            oa = orgp.setdefault('actions', {'effective': {}, 'ineffective': {}, 'recommended_counts': {}})
+            if outcome == 'effective':
+                oa['effective'][action_text] = int(oa['effective'].get(action_text, 0)) + 1
+            elif outcome == 'ineffective':
+                oa['ineffective'][action_text] = int(oa['ineffective'].get(action_text, 0)) + 1
+            save_org_profile(org, orgp)
+    except Exception:
+        pass
+
+def increment_recommended_count(key: str, action_text: str, org: Optional[str] = None) -> None:
+    prof = load_profile(key, org)
+    try:
+        actions = prof.setdefault('actions', {'effective': {}, 'ineffective': {}, 'recommended_counts': {}})
+        actions['recommended_counts'][action_text] = int(actions['recommended_counts'].get(action_text, 0)) + 1
+        save_profile(key, prof, org)
+    except Exception:
+        pass
+    # Org aggregate
+    try:
+        if org:
+            orgp = load_org_profile(org)
+            oa = orgp.setdefault('actions', {'effective': {}, 'ineffective': {}, 'recommended_counts': {}})
+            oa['recommended_counts'][action_text] = int(oa['recommended_counts'].get(action_text, 0)) + 1
+            save_org_profile(org, orgp)
+    except Exception:
+        pass
+
 # Precompiled regex and constants for faster extraction
 ROUTE_PATTERN = re.compile(r'from\s+([A-Za-z\s,]+?)\s+to\s+([A-Za-z\s,]+)', re.IGNORECASE)
 # Alternate pattern to catch '<origin> to <destination>' without leading 'from'
@@ -147,6 +322,15 @@ def extract_context_keywords(message: str) -> list[str]:
         return sorted(set(found))
     except Exception:
         return []
+
+def _variation_index(context_key: Optional[str], risk_score: float, modulo: int = 3, keywords: Optional[List[str]] = None) -> int:
+    try:
+        kw = '-'.join(sorted(keywords or [])[:4])
+        base = f"{context_key or 'ctx'}|{int(round(risk_score))}|{kw}"
+        h = hashlib.md5(base.encode('utf-8')).hexdigest()
+        return int(h[:6], 16) % max(1, modulo)
+    except Exception:
+        return 0
 
 def tailor_bullets_by_keywords(keywords: list[str]) -> list[str]:
     bullets = []
@@ -414,35 +598,329 @@ except Exception:
     route_mod = None  # type: ignore
     _route_helpers_ok = False
 
-# Lightweight coordinate inference for common origins/destinations to enable route runs from chat
-# Extend as needed; matches by substring (case-insensitive)
+# Comprehensive coordinate database for origins/destinations
+# City/Location abbreviations mapping - converts shorthand to full names
+LOCATION_ABBREVIATIONS = {
+    # USA Cities
+    "la": "los angeles",
+    "nyc": "new york",
+    "sf": "san francisco",
+    "dc": "washington dc",
+    "lv": "las vegas",
+    "phx": "phoenix",
+    "atl": "atlanta",
+    "chi": "chicago",
+    "dal": "dallas",
+    "hou": "houston",
+    "mia": "miami",
+    "sea": "seattle",
+    "bos": "boston",
+    "phi": "philadelphia",
+    "pdx": "portland",
+    
+    # International Cities
+    "hk": "hong kong",
+    "sg": "singapore",
+    "bj": "beijing",
+    "sh": "shanghai",
+    "tk": "tokyo",
+    "sy": "sydney",
+    "mel": "melbourne",
+    "lon": "london",
+    "par": "paris",
+    "ber": "berlin",
+    "rom": "rome",
+    "mad": "madrid",
+    "bkk": "bangkok",
+    "dxb": "dubai",
+    "del": "delhi",
+    "bom": "mumbai",
+    "blr": "bangalore",
+    "maa": "chennai",
+    
+    # Countries
+    "us": "usa",
+    "usa": "united states",
+    "uk": "united kingdom",
+    "uae": "dubai",
+    "cn": "china",
+    "jp": "japan",
+    "kr": "south korea",
+    "in": "india",
+    "au": "australia",
+    "nz": "new zealand",
+    "sg": "singapore",
+    "th": "thailand",
+    "my": "malaysia",
+    "id": "indonesia",
+}
+
+# Includes major cities and country fallbacks
 PLACE_COORDS = [
-    {"match": ["chennai"], "name": "Chennai, India", "lat": 13.0827, "lon": 80.2707, "country": "India"},
+    # Asia
+    {"match": ["india", "new delhi", "delhi"], "name": "New Delhi, India", "lat": 28.6139, "lon": 77.2090, "country": "India"},
+    {"match": ["chennai", "madras"], "name": "Chennai, India", "lat": 13.0827, "lon": 80.2707, "country": "India"},
     {"match": ["mumbai", "bombay"], "name": "Mumbai, India", "lat": 19.0760, "lon": 72.8777, "country": "India"},
-    {"match": ["singapore"], "name": "Singapore", "lat": 1.3521, "lon": 103.8198, "country": "Singapore"},
-    {"match": ["tokyo", "japan"], "name": "Tokyo, Japan", "lat": 35.6762, "lon": 139.6503, "country": "Japan"},
+    {"match": ["bangalore", "bengaluru"], "name": "Bangalore, India", "lat": 12.9716, "lon": 77.5946, "country": "India"},
+    {"match": ["kolkata", "calcutta"], "name": "Kolkata, India", "lat": 22.5726, "lon": 88.3639, "country": "India"},
+    {"match": ["china", "beijing"], "name": "Beijing, China", "lat": 39.9042, "lon": 116.4074, "country": "China"},
     {"match": ["shanghai"], "name": "Shanghai, China", "lat": 31.2304, "lon": 121.4737, "country": "China"},
+    {"match": ["guangzhou", "canton"], "name": "Guangzhou, China", "lat": 23.1291, "lon": 113.2644, "country": "China"},
+    {"match": ["shenzhen"], "name": "Shenzhen, China", "lat": 22.5431, "lon": 114.0579, "country": "China"},
+    {"match": ["hong kong", "hongkong"], "name": "Hong Kong", "lat": 22.3193, "lon": 114.1694, "country": "Hong Kong"},
+    {"match": ["japan", "tokyo"], "name": "Tokyo, Japan", "lat": 35.6762, "lon": 139.6503, "country": "Japan"},
+    {"match": ["osaka"], "name": "Osaka, Japan", "lat": 34.6937, "lon": 135.5023, "country": "Japan"},
+    {"match": ["yokohama"], "name": "Yokohama, Japan", "lat": 35.4437, "lon": 139.6380, "country": "Japan"},
+    {"match": ["south korea", "korea", "seoul"], "name": "Seoul, South Korea", "lat": 37.5665, "lon": 126.9780, "country": "South Korea"},
+    {"match": ["busan"], "name": "Busan, South Korea", "lat": 35.1796, "lon": 129.0756, "country": "South Korea"},
+    {"match": ["singapore"], "name": "Singapore", "lat": 1.3521, "lon": 103.8198, "country": "Singapore"},
+    {"match": ["thailand", "bangkok"], "name": "Bangkok, Thailand", "lat": 13.7563, "lon": 100.5018, "country": "Thailand"},
+    {"match": ["vietnam", "hanoi"], "name": "Hanoi, Vietnam", "lat": 21.0285, "lon": 105.8542, "country": "Vietnam"},
+    {"match": ["ho chi minh", "saigon"], "name": "Ho Chi Minh City, Vietnam", "lat": 10.8231, "lon": 106.6297, "country": "Vietnam"},
+    {"match": ["malaysia", "kuala lumpur"], "name": "Kuala Lumpur, Malaysia", "lat": 3.1390, "lon": 101.6869, "country": "Malaysia"},
+    {"match": ["indonesia", "jakarta"], "name": "Jakarta, Indonesia", "lat": -6.2088, "lon": 106.8456, "country": "Indonesia"},
+    {"match": ["philippines", "manila"], "name": "Manila, Philippines", "lat": 14.5995, "lon": 120.9842, "country": "Philippines"},
+    {"match": ["taiwan", "taipei"], "name": "Taipei, Taiwan", "lat": 25.0330, "lon": 121.5654, "country": "Taiwan"},
+    
+    # Middle East
+    {"match": ["dubai", "uae", "united arab emirates"], "name": "Dubai, UAE", "lat": 25.2048, "lon": 55.2708, "country": "UAE"},
+    {"match": ["abu dhabi"], "name": "Abu Dhabi, UAE", "lat": 24.4539, "lon": 54.3773, "country": "UAE"},
+    {"match": ["saudi arabia", "riyadh"], "name": "Riyadh, Saudi Arabia", "lat": 24.7136, "lon": 46.6753, "country": "Saudi Arabia"},
+    {"match": ["jeddah"], "name": "Jeddah, Saudi Arabia", "lat": 21.5433, "lon": 39.1728, "country": "Saudi Arabia"},
+    {"match": ["israel", "tel aviv"], "name": "Tel Aviv, Israel", "lat": 32.0853, "lon": 34.7818, "country": "Israel"},
+    {"match": ["turkey", "istanbul"], "name": "Istanbul, Turkey", "lat": 41.0082, "lon": 28.9784, "country": "Turkey"},
+    {"match": ["ankara"], "name": "Ankara, Turkey", "lat": 39.9334, "lon": 32.8597, "country": "Turkey"},
+    
+    # Europe
+    {"match": ["germany", "berlin"], "name": "Berlin, Germany", "lat": 52.5200, "lon": 13.4050, "country": "Germany"},
     {"match": ["hamburg"], "name": "Hamburg, Germany", "lat": 53.5511, "lon": 9.9937, "country": "Germany"},
-    {"match": ["los angeles", "la, usa", "la usa"], "name": "Los Angeles, USA", "lat": 34.0522, "lon": -118.2437, "country": "USA"},
-    # Russia often maps to Vladivostok for maritime routes in this demo
-    {"match": ["vladivostok", "russia"], "name": "Vladivostok, Russia", "lat": 43.1155, "lon": 131.8855, "country": "Russia"},
+    {"match": ["munich", "münchen"], "name": "Munich, Germany", "lat": 48.1351, "lon": 11.5820, "country": "Germany"},
+    {"match": ["france", "paris"], "name": "Paris, France", "lat": 48.8566, "lon": 2.3522, "country": "France"},
+    {"match": ["marseille"], "name": "Marseille, France", "lat": 43.2965, "lon": 5.3698, "country": "France"},
+    {"match": ["uk", "united kingdom", "london"], "name": "London, UK", "lat": 51.5074, "lon": -0.1278, "country": "UK"},
+    {"match": ["manchester"], "name": "Manchester, UK", "lat": 53.4808, "lon": -2.2426, "country": "UK"},
+    {"match": ["italy", "rome"], "name": "Rome, Italy", "lat": 41.9028, "lon": 12.4964, "country": "Italy"},
+    {"match": ["milan", "milano"], "name": "Milan, Italy", "lat": 45.4642, "lon": 9.1900, "country": "Italy"},
+    {"match": ["spain", "madrid"], "name": "Madrid, Spain", "lat": 40.4168, "lon": -3.7038, "country": "Spain"},
+    {"match": ["barcelona"], "name": "Barcelona, Spain", "lat": 41.3851, "lon": 2.1734, "country": "Spain"},
+    {"match": ["netherlands", "amsterdam"], "name": "Amsterdam, Netherlands", "lat": 52.3676, "lon": 4.9041, "country": "Netherlands"},
+    {"match": ["rotterdam"], "name": "Rotterdam, Netherlands", "lat": 51.9225, "lon": 4.47917, "country": "Netherlands"},
+    {"match": ["belgium", "brussels"], "name": "Brussels, Belgium", "lat": 50.8503, "lon": 4.3517, "country": "Belgium"},
+    {"match": ["antwerp"], "name": "Antwerp, Belgium", "lat": 51.2194, "lon": 4.4025, "country": "Belgium"},
+    {"match": ["switzerland", "zurich"], "name": "Zurich, Switzerland", "lat": 47.3769, "lon": 8.5417, "country": "Switzerland"},
+    {"match": ["sweden", "stockholm"], "name": "Stockholm, Sweden", "lat": 59.3293, "lon": 18.0686, "country": "Sweden"},
+    {"match": ["norway", "oslo"], "name": "Oslo, Norway", "lat": 59.9139, "lon": 10.7522, "country": "Norway"},
+    {"match": ["denmark", "copenhagen"], "name": "Copenhagen, Denmark", "lat": 55.6761, "lon": 12.5683, "country": "Denmark"},
+    {"match": ["poland", "warsaw"], "name": "Warsaw, Poland", "lat": 52.2297, "lon": 21.0122, "country": "Poland"},
+    {"match": ["russia", "moscow"], "name": "Moscow, Russia", "lat": 55.7558, "lon": 37.6173, "country": "Russia"},
+    {"match": ["vladivostok"], "name": "Vladivostok, Russia", "lat": 43.1155, "lon": 131.8855, "country": "Russia"},
+    {"match": ["st petersburg", "saint petersburg"], "name": "St Petersburg, Russia", "lat": 59.9343, "lon": 30.3351, "country": "Russia"},
+    
+    # Americas
+    {"match": ["usa", "united states", "new york", "nyc"], "name": "New York, USA", "lat": 40.7128, "lon": -74.0060, "country": "USA"},
+    {"match": ["los angeles"], "name": "Los Angeles, USA", "lat": 34.0522, "lon": -118.2437, "country": "USA"},
+    {"match": ["chicago"], "name": "Chicago, USA", "lat": 41.8781, "lon": -87.6298, "country": "USA"},
+    {"match": ["san francisco"], "name": "San Francisco, USA", "lat": 37.7749, "lon": -122.4194, "country": "USA"},
+    {"match": ["seattle"], "name": "Seattle, USA", "lat": 47.6062, "lon": -122.3321, "country": "USA"},
+    {"match": ["miami"], "name": "Miami, USA", "lat": 25.7617, "lon": -80.1918, "country": "USA"},
+    {"match": ["houston"], "name": "Houston, USA", "lat": 29.7604, "lon": -95.3698, "country": "USA"},
+    {"match": ["washington dc", "washington"], "name": "Washington DC, USA", "lat": 38.9072, "lon": -77.0369, "country": "USA"},
+    {"match": ["las vegas", "vegas"], "name": "Las Vegas, USA", "lat": 36.1699, "lon": -115.1398, "country": "USA"},
+    {"match": ["phoenix"], "name": "Phoenix, USA", "lat": 33.4484, "lon": -112.0740, "country": "USA"},
+    {"match": ["boston"], "name": "Boston, USA", "lat": 42.3601, "lon": -71.0589, "country": "USA"},
+    {"match": ["philadelphia", "philly"], "name": "Philadelphia, USA", "lat": 39.9526, "lon": -75.1652, "country": "USA"},
+    {"match": ["atlanta"], "name": "Atlanta, USA", "lat": 33.7490, "lon": -84.3880, "country": "USA"},
+    {"match": ["dallas"], "name": "Dallas, USA", "lat": 32.7767, "lon": -96.7970, "country": "USA"},
+    {"match": ["denver"], "name": "Denver, USA", "lat": 39.7392, "lon": -104.9903, "country": "USA"},
+    {"match": ["portland"], "name": "Portland, USA", "lat": 45.5152, "lon": -122.6784, "country": "USA"},
+    {"match": ["canada", "toronto"], "name": "Toronto, Canada", "lat": 43.6532, "lon": -79.3832, "country": "Canada"},
+    {"match": ["vancouver"], "name": "Vancouver, Canada", "lat": 49.2827, "lon": -123.1207, "country": "Canada"},
+    {"match": ["montreal"], "name": "Montreal, Canada", "lat": 45.5017, "lon": -73.5673, "country": "Canada"},
+    {"match": ["mexico", "mexico city"], "name": "Mexico City, Mexico", "lat": 19.4326, "lon": -99.1332, "country": "Mexico"},
+    {"match": ["brazil", "sao paulo"], "name": "Sao Paulo, Brazil", "lat": -23.5505, "lon": -46.6333, "country": "Brazil"},
+    {"match": ["rio de janeiro", "rio"], "name": "Rio de Janeiro, Brazil", "lat": -22.9068, "lon": -43.1729, "country": "Brazil"},
+    {"match": ["argentina", "buenos aires"], "name": "Buenos Aires, Argentina", "lat": -34.6037, "lon": -58.3816, "country": "Argentina"},
+    {"match": ["chile", "santiago"], "name": "Santiago, Chile", "lat": -33.4489, "lon": -70.6693, "country": "Chile"},
+    {"match": ["colombia", "bogota"], "name": "Bogota, Colombia", "lat": 4.7110, "lon": -74.0721, "country": "Colombia"},
+    {"match": ["peru", "lima"], "name": "Lima, Peru", "lat": -12.0464, "lon": -77.0428, "country": "Peru"},
+    
+    # Africa
+    {"match": ["south africa", "johannesburg"], "name": "Johannesburg, South Africa", "lat": -26.2041, "lon": 28.0473, "country": "South Africa"},
+    {"match": ["cape town"], "name": "Cape Town, South Africa", "lat": -33.9249, "lon": 18.4241, "country": "South Africa"},
+    {"match": ["egypt", "cairo"], "name": "Cairo, Egypt", "lat": 30.0444, "lon": 31.2357, "country": "Egypt"},
+    {"match": ["nigeria", "lagos"], "name": "Lagos, Nigeria", "lat": 6.5244, "lon": 3.3792, "country": "Nigeria"},
+    {"match": ["kenya", "nairobi"], "name": "Nairobi, Kenya", "lat": -1.2864, "lon": 36.8172, "country": "Kenya"},
+    {"match": ["morocco", "casablanca"], "name": "Casablanca, Morocco", "lat": 33.5731, "lon": -7.5898, "country": "Morocco"},
+    
+    # Oceania
+    {"match": ["australia", "sydney"], "name": "Sydney, Australia", "lat": -33.8688, "lon": 151.2093, "country": "Australia"},
+    {"match": ["melbourne"], "name": "Melbourne, Australia", "lat": -37.8136, "lon": 144.9631, "country": "Australia"},
+    {"match": ["brisbane"], "name": "Brisbane, Australia", "lat": -27.4698, "lon": 153.0251, "country": "Australia"},
+    {"match": ["perth"], "name": "Perth, Australia", "lat": -31.9505, "lon": 115.8605, "country": "Australia"},
+    {"match": ["new zealand", "auckland"], "name": "Auckland, New Zealand", "lat": -36.8485, "lon": 174.7633, "country": "New Zealand"},
+    {"match": ["wellington"], "name": "Wellington, New Zealand", "lat": -41.2865, "lon": 174.7762, "country": "New Zealand"},
 ]
 
+# Geocoding API cache - stores location lookups to avoid repeated API calls
+_GEOCODING_CACHE: Dict[str, Optional[dict]] = {}
+_GEOCODING_CACHE_TTL_S = 86400  # 24 hours
+
+def _geocode_with_nominatim(location: str, timeout: float = 3.0) -> Optional[dict]:
+    """
+    Use Nominatim (OpenStreetMap) API to geocode a location.
+    FREE - No API key required!
+    
+    Returns: {"name": str, "lat": float, "lon": float, "country": str} or None
+    """
+    try:
+        # Check cache first
+        cache_key = location.lower().strip()
+        if cache_key in _GEOCODING_CACHE:
+            cached = _GEOCODING_CACHE[cache_key]
+            if cached is not None or (time.time() - cached.get('_cached_at', 0)) < _GEOCODING_CACHE_TTL_S:
+                return cached
+        
+        # Nominatim API endpoint (free, no key needed)
+        url = f"https://nominatim.openstreetmap.org/search"
+        params = {
+            'q': location,
+            'format': 'json',
+            'limit': 1,
+            'addressdetails': 1
+        }
+        headers = {
+            'User-Agent': 'SupplyChainRiskPredictor/1.0'  # Required by Nominatim
+        }
+        
+        response = requests.get(url, params=params, headers=headers, timeout=timeout)
+        
+        if response.status_code == 200:
+            data = response.json()
+            if data and len(data) > 0:
+                result = data[0]
+                address = result.get('address', {})
+                
+                # Extract country name
+                country = (
+                    address.get('country') or
+                    address.get('country_name') or
+                    result.get('display_name', '').split(',')[-1].strip()
+                )
+                
+                # Extract city/place name
+                place_name = (
+                    address.get('city') or
+                    address.get('town') or
+                    address.get('village') or
+                    address.get('state') or
+                    result.get('display_name', '').split(',')[0].strip()
+                )
+                
+                geocoded = {
+                    'name': f"{place_name}, {country}",
+                    'lat': float(result['lat']),
+                    'lon': float(result['lon']),
+                    'country': country,
+                    'display_name': result.get('display_name', ''),
+                    'match': [location.lower()],
+                    '_source': 'nominatim_api',
+                    '_cached_at': time.time()
+                }
+                
+                # Cache the result
+                _GEOCODING_CACHE[cache_key] = geocoded
+                logger.info(f"✓ Geocoded '{location}' → {geocoded['name']} via Nominatim API")
+                return geocoded
+        
+        # Cache negative result to avoid repeated failed lookups
+        _GEOCODING_CACHE[cache_key] = None
+        return None
+        
+    except requests.Timeout:
+        logger.warning(f"Nominatim API timeout for '{location}'")
+        return None
+    except Exception as e:
+        logger.warning(f"Nominatim API error for '{location}': {str(e)}")
+        return None
+
+def _context_key_for_profile(analysis_type: str, supplier_data: Dict[str, Any] | None, route_metadata: Dict[str, Any] | None) -> Optional[str]:
+    try:
+        if analysis_type == 'route_risk_analysis' and route_metadata:
+            o = str(route_metadata.get('origin') or '').strip()
+            d = str(route_metadata.get('destination') or '').strip()
+            if o and d:
+                return f"{o}->{d}"
+        else:
+            name = (supplier_data or {}).get('supplier_name')
+            if name:
+                return str(name).strip()
+    except Exception:
+        pass
+    return None
+
+def _expand_abbreviations(text: str) -> str:
+    """Expand common city/location abbreviations to full names."""
+    if not text:
+        return text
+    
+    # Tokenize by common separators
+    words = text.lower().strip().split()
+    expanded_words = []
+    
+    for word in words:
+        # Clean punctuation
+        clean_word = word.strip('.,!?;:')
+        # Check if it's an abbreviation
+        if clean_word in LOCATION_ABBREVIATIONS:
+            expanded_words.append(LOCATION_ABBREVIATIONS[clean_word])
+        else:
+            expanded_words.append(word)
+    
+    return ' '.join(expanded_words)
+
 def _infer_place_coords(label: str) -> Optional[dict]:
+    """
+    Infer place coordinates with 3-tier approach:
+    1. Check local database (PLACE_COORDS) - fast
+    2. Expand abbreviations and check again
+    3. Use Nominatim API - handles ANY location worldwide
+    """
     if not label:
         return None
-    low = label.lower().strip()
+    
+    # First, expand any abbreviations
+    expanded_label = _expand_abbreviations(label)
+    low = expanded_label.lower().strip()
+    
+    # Tier 1: Check local database (fast)
     for item in PLACE_COORDS:
         for tok in item["match"]:
             if tok in low:
+                logger.debug(f"✓ Found '{label}' in local database: {item['name']}")
                 return item
-    # Try simple ", Country" suffix parsing
-    parts = [p.strip() for p in label.split(",")]
+    
+    # Tier 2: Try simple ", Country" suffix parsing
+    parts = [p.strip() for p in expanded_label.split(",")]
     if parts and len(parts[-1]) > 1:
         country = parts[-1]
         for item in PLACE_COORDS:
             if item.get("country", "").lower() == country.lower():
+                logger.debug(f"✓ Found '{label}' via country match: {item['name']}")
                 return item
+    
+    # Tier 3: Use Nominatim API (handles ANY location worldwide)
+    logger.info(f"Location '{label}' not in local database, trying Nominatim API...")
+    geocoded = _geocode_with_nominatim(expanded_label)
+    if geocoded:
+        return geocoded
+    
+    # Last resort: try original label if expansion changed it
+    if expanded_label != label:
+        geocoded = _geocode_with_nominatim(label)
+        if geocoded:
+            return geocoded
+    
+    logger.warning(f"✗ Could not resolve location: '{label}'")
     return None
 
 def _clean_place_label(text: str) -> str:
@@ -928,139 +1406,124 @@ def extract_route_info(message):
 
 def extract_real_world_shipping_info(message):
     """
-    Enhanced extraction function that handles real-world companies and shipping routes.
-    Combines company recognition with route analysis for realistic risk assessment.
+    Route-focused extraction function for shipping risk analysis.
+    Supports natural queries like "send package from India to China".
+    Pure route analysis without supplier/company logic.
     """
     try:
-        # Check for route-based analysis first
+        # Check for route-based analysis (from X to Y)
         route_match = ROUTE_PATTERN.search(message) or ALT_ROUTE_PATTERN.search(message)
         origin = None
         destination = None
         o_place = None
         d_place = None
+        
         if route_match:
             origin = _clean_place_label(route_match.group(1).strip())
             destination = _clean_place_label(route_match.group(2).strip())
+            
+            # Expand abbreviations before comparison
+            origin_expanded = _expand_abbreviations(origin)
+            destination_expanded = _expand_abbreviations(destination)
+            
             o_place = _infer_place_coords(origin)
             d_place = _infer_place_coords(destination)
-        
-        # Extract company name with enhanced patterns
-        company_name = None
-        for pattern in NAME_PATTERNS:
-            match = pattern.search(message)
-            if match:
-                extracted_name = match.group(1).strip()
-                # Check if it's a real company
-                if is_real_company(extracted_name):
-                    company_name = extracted_name
-                    break
-                # Store as fallback if no real company found
-                if not company_name:
-                    company_name = extracted_name
-        
-        # Get base supplier data
-        if company_name and is_real_company(company_name):
-            # Use real company data
-            company_data = get_company_data(company_name)
-            supplier_data = {
-                'supplier_id': generate_supplier_id(),
-                'supplier_name': company_data['official_name'],
-                'country': company_data['headquarters'],
-                'supplier_tier': company_data['supplier_tier'],
-                'financial_health_score': company_data['financial_health_score'],
-                'delivery_performance': company_data['delivery_performance'],
-                'quality_score': company_data['quality_score'],
-                'price_volatility': company_data['price_volatility'],
-                'geopolitical_risk': company_data['geopolitical_risk'],
-                'weather_impact_score': company_data['weather_impact_score'],
-                'lead_time_days': company_data['lead_time_days'],
-                'inventory_turnover': company_data['inventory_turnover']
-            }
-        else:
-            # Fall back to generic extraction
-            fallback_result = extract_supplier_info(message)
-            if fallback_result and fallback_result.get('success'):
-                return fallback_result
-            else:
-                # Create basic supplier data
-                supplier_data = {
-                    'supplier_id': generate_supplier_id(),
-                    'supplier_name': (company_name or ('Route Shipping Analysis' if route_match else 'Unknown Company')),
-                    # If route present, prefer origin country; else default
-                    'country': ((o_place or {}).get('country') if route_match else 'USA') or 'USA',
-                    'supplier_tier': 'Tier_2',
-                    'financial_health_score': 60.0,
-                    'delivery_performance': 75.0,
-                    'quality_score': 80.0,
-                    'price_volatility': 3.0,
-                    'geopolitical_risk': 3.0,
-                    'weather_impact_score': 3.0,
-                    'lead_time_days': 30.0,
-                    'inventory_turnover': 8.0
+            
+            # Validate that origin and destination are different
+            if origin_expanded.lower().strip() == destination_expanded.lower().strip():
+                return {
+                    'success': False,
+                    'error': 'Origin and destination cannot be the same location. Please specify different locations.'
+                }
+            
+            # Also check if resolved places are the same
+            if o_place and d_place and o_place['name'] == d_place['name']:
+                return {
+                    'success': False,
+                    'error': f'Origin and destination both resolve to {o_place["name"]}. Please specify different locations.'
                 }
         
-        # Apply route-based adjustments if route detected
-        route_metadata = None
-        if origin and destination:
-            route_adjustments = calculate_route_risk_adjustments(origin, destination)
-            
-            # Apply adjustments to supplier data
-            supplier_data['geopolitical_risk'] += route_adjustments.get('geopolitical_risk', 0)
-            supplier_data['weather_impact_score'] += route_adjustments.get('weather_impact', 0)
-            supplier_data['lead_time_days'] += route_adjustments.get('lead_time_modifier', 0)
-            
-            # Adjust delivery performance based on route
-            delivery_adjustment = route_adjustments.get('delivery_modifier', 0)
-            if delivery_adjustment > 0:
-                supplier_data['delivery_performance'] = max(10, supplier_data['delivery_performance'] - delivery_adjustment * 2)
-            elif delivery_adjustment < 0:
-                supplier_data['delivery_performance'] = min(100, supplier_data['delivery_performance'] + abs(delivery_adjustment) * 3)
-            
-            # Ensure values stay within valid ranges
-            supplier_data['geopolitical_risk'] = max(1.0, min(10.0, supplier_data['geopolitical_risk']))
-            supplier_data['weather_impact_score'] = max(1.0, min(10.0, supplier_data['weather_impact_score']))
-            supplier_data['lead_time_days'] = max(5.0, min(120.0, supplier_data['lead_time_days']))
-            supplier_data['delivery_performance'] = max(10.0, min(100.0, supplier_data['delivery_performance']))
-            
-            # Resolve countries and friendly labels
-            o_country = (o_place or {}).get('country') or (origin.split(',')[-1].strip() if ',' in origin else 'Multi-Country')
-            d_country = (d_place or {}).get('country') or (destination.split(',')[-1].strip() if ',' in destination else 'Multi-Country')
-            # Ensure supplier country reflects origin for encoding
-            if isinstance(supplier_data, dict):
-                supplier_data['country'] = o_country
-                # Use a clear route label for name when no real company
-                if supplier_data.get('supplier_name') in (None, '', 'Unknown Company'):
-                    supplier_data['supplier_name'] = 'Route Shipping Analysis'
-            route_metadata = {
-                'route_detected': True,
-                'origin': (o_place or {}).get('name') or origin,
-                'destination': (d_place or {}).get('name') or destination,
-                'origin_coords': {'lat': (o_place or {}).get('lat'), 'lon': (o_place or {}).get('lon')},
-                'destination_coords': {'lat': (d_place or {}).get('lat'), 'lon': (d_place or {}).get('lon')},
-                'origin_country': o_country,
-                'destination_country': d_country,
-                'primary_shipping_mode': 'Sea',
-                'adjustments_applied': route_adjustments
+        if not origin or not destination:
+            # No valid route detected
+            return {
+                'success': False,
+                'error': 'Could not detect a shipping route. Please specify origin and destination (e.g., "from India to China")'
             }
+        
+        # Create baseline shipping data for the route
+        # Use neutral baseline values that will be adjusted by route-specific factors
+        o_country = (o_place or {}).get('country') or (origin.split(',')[-1].strip() if ',' in origin else origin)
+        d_country = (d_place or {}).get('country') or (destination.split(',')[-1].strip() if ',' in destination else destination)
+        
+        route_data = {
+            'supplier_id': generate_supplier_id(),
+            'supplier_name': f"Route: {origin} → {destination}",
+            'country': o_country,
+            'supplier_tier': 'Tier_2',
+            'financial_health_score': 70.0,  # Neutral baseline
+            'delivery_performance': 75.0,
+            'quality_score': 75.0,
+            'price_volatility': 3.0,
+            'geopolitical_risk': 3.0,  # Will be adjusted by route
+            'weather_impact_score': 3.0,  # Will be adjusted by route
+            'lead_time_days': 30.0,  # Will be adjusted by route
+            'inventory_turnover': 8.0
+        }
+        
+        # Apply route-based adjustments
+        route_adjustments = calculate_route_risk_adjustments(origin, destination)
+        
+        # Apply adjustments to route data
+        route_data['geopolitical_risk'] += route_adjustments.get('geopolitical_risk', 0)
+        route_data['weather_impact_score'] += route_adjustments.get('weather_impact', 0)
+        route_data['lead_time_days'] += route_adjustments.get('lead_time_modifier', 0)
+        
+        # Adjust delivery performance based on route
+        delivery_adjustment = route_adjustments.get('delivery_modifier', 0)
+        if delivery_adjustment > 0:
+            route_data['delivery_performance'] = max(10, route_data['delivery_performance'] - delivery_adjustment * 2)
+        elif delivery_adjustment < 0:
+            route_data['delivery_performance'] = min(100, route_data['delivery_performance'] + abs(delivery_adjustment) * 3)
+        
+        # Ensure values stay within valid ranges
+        route_data['geopolitical_risk'] = max(1.0, min(10.0, route_data['geopolitical_risk']))
+        route_data['weather_impact_score'] = max(1.0, min(10.0, route_data['weather_impact_score']))
+        route_data['lead_time_days'] = max(5.0, min(120.0, route_data['lead_time_days']))
+        route_data['delivery_performance'] = max(10.0, min(100.0, route_data['delivery_performance']))
+        
+        # Build route metadata
+        route_metadata = {
+            'route_detected': True,
+            'origin': (o_place or {}).get('name') or origin,
+            'destination': (d_place or {}).get('name') or destination,
+            'origin_coords': {'lat': (o_place or {}).get('lat'), 'lon': (o_place or {}).get('lon')},
+            'destination_coords': {'lat': (d_place or {}).get('lat'), 'lon': (d_place or {}).get('lon')},
+            'origin_country': o_country,
+            'destination_country': d_country,
+            'primary_shipping_mode': 'Sea',
+            'adjustments_applied': route_adjustments
+        }
         
         return {
             'success': True,
-            'data': supplier_data,
+            'data': route_data,
             'route_metadata': route_metadata,
-            'analysis_type': 'route_risk_analysis' if route_metadata else 'supplier_analysis',
+            'analysis_type': 'route_risk_analysis',
             'extracted_info': {
-                'company': supplier_data['supplier_name'],
-                'location': supplier_data['country'],
-                'tier': supplier_data['supplier_tier'],
-                'is_real_company': is_real_company(company_name) if company_name else False,
-                'route': f"{origin} to {destination}" if origin and destination else None
+                'route_name': route_data['supplier_name'],
+                'origin': origin,
+                'destination': destination,
+                'origin_country': o_country,
+                'destination_country': d_country
             }
         }
         
     except Exception as e:
-        logger.error(f"Error in enhanced extraction: {str(e)}")
-        # Fall back to basic extraction
-        return extract_supplier_info(message)
+        logger.error(f"Error in route extraction: {str(e)}")
+        return {
+            'success': False,
+            'error': f'Failed to parse route: {str(e)}'
+        }
 
 def extract_supplier_info(message):
     """
@@ -1228,6 +1691,7 @@ def generate_enhanced_response(
     analysis_type='supplier_analysis',
     extracted_info=None,
     turn_index: int = 0,
+    org: Optional[str] = None,
 ):
     """
     Generate enhanced response with action plan, timeline, and detailed recommendations
@@ -1246,10 +1710,44 @@ def generate_enhanced_response(
             turn_index=turn_index,
         )
 
+    # Detect system capabilities (live signals, route helpers, etc.)
+    capabilities = get_system_capabilities()
+
     # Default: supplier analysis enhanced response
-    action_plan = generate_action_plan(supplier_data, prediction_result)
+    # Load profiles for continuous learning (context + org aggregate)
+    prof_key = _context_key_for_profile(analysis_type, supplier_data, route_metadata)
+    context_profile = load_profile(prof_key, org) if prof_key else None
+    org_profile = load_org_profile(org) if org else None
+    # Merge simple action feedback signals so org-level learning influences plan while keeping per-context specificity
+    merged_profile = None
+    try:
+        if context_profile or org_profile:
+            merged_profile = {'actions': {'effective': {}, 'ineffective': {}, 'recommended_counts': {}}}
+            for prof in [org_profile or {}, context_profile or {}]:
+                acts = (prof.get('actions') or {}) if isinstance(prof, dict) else {}
+                for k, mp in [('effective', acts.get('effective', {})), ('ineffective', acts.get('ineffective', {})), ('recommended_counts', acts.get('recommended_counts', {}))]:
+                    for a_text, cnt in (mp or {}).items():
+                        merged_profile['actions'][k][a_text] = int(merged_profile['actions'][k].get(a_text, 0)) + int(cnt or 0)
+    except Exception:
+        merged_profile = context_profile or org_profile
+
+    _kw = extract_context_keywords(original_message)
+    action_plan = generate_action_plan(
+        supplier_data,
+        prediction_result,
+        capabilities=capabilities,
+        profile=merged_profile,
+        keywords=_kw,
+        context_key=prof_key,
+    )
     timeline = generate_timeline(risk_category, prediction_result.get('key_risk_factors', []))
-    strategic_recommendations = generate_strategic_recommendations(supplier_data, prediction_result)
+    strategic_recommendations = generate_strategic_recommendations(
+        supplier_data,
+        prediction_result,
+        capabilities=capabilities,
+        keywords=_kw,
+        context_key=prof_key,
+    )
 
     conversational_summary = build_conversational_summary(
         supplier_data,
@@ -1266,7 +1764,7 @@ def generate_enhanced_response(
     )
 
     # Tailor by context keywords
-    keywords = extract_context_keywords(original_message)
+    keywords = _kw
     rme = compute_risk_management_estimate(keywords, risk_score, risk_category)
 
     return {
@@ -1298,6 +1796,7 @@ def generate_enhanced_response(
         'action_plan': action_plan,
         'timeline': timeline,
         'strategic_recommendations': strategic_recommendations,
+    'communication_plan': generate_communication_plan(risk_category, capabilities=capabilities),
         'follow_up_questions': follow_ups,
         'next_steps': generate_next_steps(risk_category),
         'monitoring': {
@@ -1308,7 +1807,8 @@ def generate_enhanced_response(
         'keywords': keywords,
         'risk_management_estimate': rme,
         'extracted_from_message': original_message[:100] + '...' if len(original_message) > 100 else original_message,
-        'analysis_timestamp': prediction_result.get('timestamp')
+        'analysis_timestamp': prediction_result.get('timestamp'),
+        'profile_context': {'context_key': prof_key, 'org': org} if prof_key or org else None,
     }
 
 def generate_route_enhanced_response(supplier_data, prediction_result, route_metadata, extracted_info=None, turn_index: int = 0):
@@ -1318,7 +1818,23 @@ def generate_route_enhanced_response(supplier_data, prediction_result, route_met
     risk_score = prediction_result['risk_score']
     risk_category = prediction_result['risk_category']
     
+    # Normalize route metadata with safe defaults to avoid KeyError
+    route_metadata = dict(route_metadata or {})
+    try:
+        route_metadata.setdefault('origin', 'Origin')
+        route_metadata.setdefault('destination', 'Destination')
+        route_metadata.setdefault('distance_km', 5000)
+        route_metadata.setdefault('primary_shipping_mode', 'Sea')
+        route_metadata.setdefault('major_ports', [])
+        route_metadata.setdefault('estimated_cost_range', {'min_cost_usd': 1500, 'max_cost_usd': 3500, 'unit': 'per shipment'})
+        route_metadata.setdefault('seasonal_factors', {'optimal_window': 'Oct–Mar', 'optimal_season': 'October–April'})
+        route_metadata.setdefault('documentation_requirements', ['Bill of Lading', 'Commercial Invoice', 'Packing List'])
+        route_metadata.setdefault('alternative_routes', [])
+    except Exception:
+        pass
+
     # Route-specific action plan
+    capabilities = get_system_capabilities()
     action_plan = generate_route_action_plan(route_metadata, prediction_result)
     
     # Route-specific timeline
@@ -1360,12 +1876,12 @@ def generate_route_enhanced_response(supplier_data, prediction_result, route_met
             rme=rme,
         ),
         'route_info': {
-            'origin': route_metadata['origin'],
-            'destination': route_metadata['destination'],
-            'distance': f"{route_metadata['distance_km']:,} km",
-            'estimated_transit_time': f"{int(supplier_data['lead_time_days'])} days",
-            'primary_mode': route_metadata['primary_shipping_mode'],
-            'major_ports': route_metadata['major_ports']
+            'origin': route_metadata.get('origin'),
+            'destination': route_metadata.get('destination'),
+            'distance': f"{int(route_metadata.get('distance_km', 0)):,} km" if isinstance(route_metadata.get('distance_km'), (int, float)) else str(route_metadata.get('distance_km')),
+            'estimated_transit_time': f"{int(supplier_data.get('lead_time_days') or 0)} days",
+            'primary_mode': route_metadata.get('primary_shipping_mode'),
+            'major_ports': route_metadata.get('major_ports', []),
         },
         'risk_assessment': {
             'score': round(risk_score, 2),
@@ -1375,19 +1891,20 @@ def generate_route_enhanced_response(supplier_data, prediction_result, route_met
             'confidence': calculate_route_confidence(route_metadata)
         },
         'shipping_analysis': {
-            'cost_estimate': route_metadata['estimated_cost_range'],
-            'seasonal_considerations': route_metadata['seasonal_factors'],
-            'documentation_required': route_metadata['documentation_requirements'],
-            'alternative_routes': route_metadata['alternative_routes']
+            'cost_estimate': route_metadata.get('estimated_cost_range', {}),
+            'seasonal_considerations': route_metadata.get('seasonal_factors', {}),
+            'documentation_required': route_metadata.get('documentation_requirements', []),
+            'alternative_routes': route_metadata.get('alternative_routes', []),
         },
         'action_plan': action_plan,
         'timeline': timeline,
-        'strategic_recommendations': strategic_recommendations,
+    'strategic_recommendations': strategic_recommendations,
+    'communication_plan': generate_communication_plan(risk_category, capabilities=capabilities),
         'follow_up_questions': follow_ups,
         'route_specific_insights': {
             'optimal_shipping_window': get_optimal_shipping_window(route_metadata),
             'risk_mitigation_strategies': get_route_risk_mitigation(route_metadata),
-            'monitoring_checkpoints': get_route_monitoring_points(route_metadata)
+            'monitoring_checkpoints': get_route_monitoring_points(route_metadata),
         },
         'keywords': keywords,
         'risk_management_estimate': rme,
@@ -1672,12 +2189,12 @@ def generate_route_recommendations(route_metadata, prediction_result):
     recommendations.append({
         'category': 'Timing Optimization',
         'recommendation': 'Schedule shipments during optimal weather windows',
-        'details': f"Best seasons: {route_metadata['seasonal_factors'].get('optimal_window', 'October-March')}",
+        'details': f"Best seasons: {route_metadata.get('seasonal_factors', {}).get('optimal_window', 'October-March')}",
         'impact': 'High'
     })
     
     # Cost optimization
-    cost_info = route_metadata['estimated_cost_range']
+    cost_info = route_metadata.get('estimated_cost_range', {'min_cost_usd': 1500, 'max_cost_usd': 3500, 'unit': 'per shipment'})
     recommendations.append({
         'category': 'Cost Management', 
         'recommendation': 'Leverage volume discounts and consolidation',
@@ -1689,7 +2206,7 @@ def generate_route_recommendations(route_metadata, prediction_result):
     recommendations.append({
         'category': 'Risk Diversification',
         'recommendation': 'Develop multi-route strategy',
-        'details': f"Primary alternatives: {', '.join(route_metadata['alternative_routes'][:3])}",
+        'details': f"Primary alternatives: {', '.join((route_metadata.get('alternative_routes') or [])[:3])}",
         'impact': 'High'
     })
     
@@ -1724,14 +2241,14 @@ def get_route_risk_factors(route_metadata, prediction_result):
 def calculate_route_confidence(route_metadata):
     """Calculate confidence in route analysis"""
     # Higher confidence for well-established routes
-    if route_metadata['distance_km'] in [5950, 4200]:  # Known routes in our database
+    if int(route_metadata.get('distance_km', 0)) in [5950, 4200]:  # Known routes in our database
         return 92
     else:
         return 78  # Estimated routes
 
 def get_optimal_shipping_window(route_metadata):
     """Get optimal shipping timing"""
-    return route_metadata['seasonal_factors'].get('optimal_season', 'October-April (avoiding monsoon season)')
+    return (route_metadata.get('seasonal_factors') or {}).get('optimal_season', 'October-April (avoiding monsoon season)')
 
 def get_route_risk_mitigation(route_metadata):
     """Get route-specific risk mitigation strategies"""
@@ -1746,45 +2263,75 @@ def get_route_risk_mitigation(route_metadata):
 def get_route_monitoring_points(route_metadata):
     """Get key monitoring checkpoints along route"""
     return [
-        f"Origin: {route_metadata['origin']} - Departure confirmation",
+    f"Origin: {route_metadata.get('origin','Origin')} - Departure confirmation",
         f"Major Hub: Singapore/Dubai - Transit status update",
-        f"Destination: {route_metadata['destination']} - Arrival notification",
+    f"Destination: {route_metadata.get('destination','Destination')} - Arrival notification",
         "Customs Clearance - Documentation processing",
         "Final Delivery - Completion confirmation"
     ]
 
-def generate_action_plan(supplier_data, prediction_result):
+def get_system_capabilities() -> Dict[str, Any]:
+    """Detect runtime capabilities to tailor recommendations (live APIs, helpers)."""
+    caps = {}
+    try:
+        caps['realtime_enabled'] = os.getenv('REALTIME_ENABLE', '0') == '1'
+        caps['realtime_live_allowed'] = os.getenv('REALTIME_ENABLE_LIVE', '0') == '1'
+    except Exception:
+        caps['realtime_enabled'] = False
+        caps['realtime_live_allowed'] = False
+    try:
+        caps['route_helpers_ok'] = bool(globals().get('_route_helpers_ok', False))
+    except Exception:
+        caps['route_helpers_ok'] = False
+    try:
+        caps['compute_realtime_available'] = globals().get('compute_realtime_features') is not None
+    except Exception:
+        caps['compute_realtime_available'] = False
+    return caps
+
+def generate_action_plan(
+    supplier_data,
+    prediction_result,
+    capabilities: Optional[Dict[str, Any]] = None,
+    profile: Optional[Dict[str, Any]] = None,
+    keywords: Optional[List[str]] = None,
+    context_key: Optional[str] = None,
+):
     """Generate specific action plan based on risk factors"""
     actions = []
     risk_score = prediction_result['risk_score']
     key_factors = prediction_result.get('key_risk_factors', [])
+    capabilities = capabilities or {}
+    profile = profile or {}
+    keywords = keywords or []
+    v_idx = _variation_index(context_key, float(risk_score or 0), 4, keywords)
     
-    if risk_score >= 70:  # High Risk
+    if risk_score >= 70:  # High Risk — decisive, time-bound
         actions.extend([
             {
                 'priority': 'Critical',
-                'action': 'Immediate supplier audit and on-site assessment',
+                'action': 'Launch on-site audit; freeze new POs until pass rate > 95%',
                 'owner': 'Supply Chain Manager',
-                'estimated_effort': '2-3 weeks'
+                'estimated_effort': 'Start within 48 hours; complete in 2 weeks'
             },
             {
                 'priority': 'Critical',
-                'action': 'Activate backup suppliers and increase safety stock',
+                'action': 'Activate backup supplier; raise safety stock by 20% until stability for 4 weeks',
                 'owner': 'Procurement Team',
-                'estimated_effort': '1 week'
+                'estimated_effort': 'Within 5 days'
             }
         ])
     elif risk_score >= 40:  # Medium Risk
         actions.extend([
             {
                 'priority': 'High',
-                'action': 'Schedule supplier performance review meeting',
+                'action': 'Run performance review; set 30-day corrective plan with 2 KPIs',
                 'owner': 'Category Manager',
                 'estimated_effort': '1 week'
             },
             {
                 'priority': 'Medium',
-                'action': 'Develop supplier improvement plan',
+                'action': 'Deploy improvement plan with weekly KPI review (OTD + quality)',
                 'owner': 'Supplier Development Team',
                 'estimated_effort': '2-4 weeks'
             }
@@ -1793,7 +2340,7 @@ def generate_action_plan(supplier_data, prediction_result):
         actions.extend([
             {
                 'priority': 'Low',
-                'action': 'Continue regular monitoring and quarterly reviews',
+                'action': 'Formalize quarterly review; document best practices and share across org',
                 'owner': 'Procurement Team',
                 'estimated_effort': 'Ongoing'
             }
@@ -1804,25 +2351,89 @@ def generate_action_plan(supplier_data, prediction_result):
         if 'financial' in factor.lower():
             actions.append({
                 'priority': 'High',
-                'action': 'Request updated financial statements and credit reports',
+                'action': 'Obtain updated financials; add credit check; cap exposure at 30 days until stable',
                 'owner': 'Finance Team',
                 'estimated_effort': '1-2 weeks'
             })
         elif 'delivery' in factor.lower() or 'performance' in factor.lower():
             actions.append({
                 'priority': 'Medium',
-                'action': 'Implement delivery performance tracking dashboard',
+                'action': 'Stand up OTD dashboard with alerts >5% slippage; weekly vendor call',
                 'owner': 'Supply Chain Team',
                 'estimated_effort': '2-3 weeks'
             })
         elif 'geopolitical' in factor.lower():
             actions.append({
                 'priority': 'Medium',
-                'action': 'Assess alternative suppliers in different regions',
+                'action': 'Qualify alt supplier in low-risk region; 2 sample POs this month',
                 'owner': 'Strategic Sourcing',
                 'estimated_effort': '4-6 weeks'
             })
     
+    # Tailor to capabilities (live signals, APIs)
+    if capabilities.get('realtime_enabled') and capabilities.get('compute_realtime_available'):
+        actions.append({
+            'priority': 'High' if risk_score >= 70 else 'Medium',
+            'action': 'Enable live alerts for weather/news spikes; auto-notify owner on threshold breach',
+            'owner': 'Ops/Analytics',
+            'estimated_effort': '1-2 days'
+        })
+    elif not capabilities.get('realtime_enabled'):
+        actions.append({
+            'priority': 'Medium',
+            'action': 'Turn on realtime signals; set default thresholds now and tune next week',
+            'owner': 'Platform/IT',
+            'estimated_effort': '1-3 days'
+        })
+
+    # Light variation to avoid identical phrasing
+    try:
+        if v_idx == 1:
+            actions.append({
+                'priority': 'Medium',
+                'action': 'Cross-functional war-room (procurement/quality/logistics) for 2 sprints',
+                'owner': 'Supply Chain PMO',
+                'estimated_effort': '1 week'
+            })
+        elif v_idx == 2:
+            actions.append({
+                'priority': 'Medium',
+                'action': 'Negotiate SLAs with penalties for late delivery >3% month-over-month',
+                'owner': 'Procurement Legal',
+                'estimated_effort': '2 weeks'
+            })
+        elif v_idx == 3:
+            actions.append({
+                'priority': 'Medium',
+                'action': 'Pilot vendor-managed inventory for top 2 SKUs',
+                'owner': 'Planning',
+                'estimated_effort': '3-4 weeks'
+            })
+    except Exception:
+        pass
+
+    # Personalize using profile feedback: down-rank or remove ineffective actions, prioritize effective ones
+    try:
+        ineffective_map = ((profile or {}).get('actions', {}) or {}).get('ineffective', {})
+        effective_map = ((profile or {}).get('actions', {}) or {}).get('effective', {})
+        rec_counts = ((profile or {}).get('actions', {}) or {}).get('recommended_counts', {})
+        # Filter actions marked ineffective multiple times
+        filtered = []
+        for a in actions:
+            txt = str(a.get('action') or '')
+            if ineffective_map.get(txt, 0) >= 2:
+                continue  # skip repeatedly ineffective
+            filtered.append(a)
+        actions = filtered
+        # Promote actions marked effective
+        # Add novelty by slightly demoting items we have recommended too often
+        def _score(a: dict) -> float:
+            t = str(a.get('action') or '')
+            return (effective_map.get(t, 0) * 2.0) - (rec_counts.get(t, 0) * 0.3)
+        actions.sort(key=lambda a: _score(a), reverse=True)
+    except Exception:
+        pass
+
     return actions
 
 def generate_timeline(risk_category, key_factors):
@@ -1849,34 +2460,116 @@ def generate_timeline(risk_category, key_factors):
             'long_term': '12 months: Annual strategic review'
         }
 
-def generate_strategic_recommendations(supplier_data, prediction_result):
+def generate_strategic_recommendations(
+    supplier_data,
+    prediction_result,
+    capabilities: Optional[Dict[str, Any]] = None,
+    keywords: Optional[List[str]] = None,
+    context_key: Optional[str] = None,
+):
     """Generate strategic recommendations based on analysis"""
     recommendations = []
     risk_score = prediction_result['risk_score']
+    capabilities = capabilities or {}
+    keywords = keywords or []
+    v_idx = _variation_index(context_key, float(risk_score or 0), 3, keywords)
     
     if risk_score >= 70:
         recommendations.extend([
-            '🚨 Consider diversifying supplier base to reduce dependency',
-            '🔍 Implement enhanced due diligence processes',
-            '📋 Develop detailed contingency plans for supply disruption',
-            '🤝 Engage with supplier leadership on improvement initiatives'
+            '🚨 Reduce dependency: shift 30–50% of volume to alternates within 45 days',
+            '🔍 Run deep-dive due diligence and compliance re-checks this week',
+            '📋 Activate a disruption playbook with clear owners and thresholds',
+            '🤝 Engage supplier leadership for a weekly executive checkpoint'
         ])
     elif risk_score >= 40:
         recommendations.extend([
-            '📈 Implement supplier development program',
-            '📊 Increase monitoring frequency and KPI tracking',
-            '🎯 Set clear performance improvement targets',
-            '🔄 Regular supplier business reviews'
+            '📈 Launch supplier development program with 2 measurable KPIs',
+            '📊 Move to weekly KPI tracking and a monthly steering review',
+            '🎯 Set a 90-day improvement target (e.g., OTD +5 pts, defects -20%)',
+            '🔄 Hold monthly business reviews until stable for 2 quarters'
         ])
     else:
         recommendations.extend([
-            '✅ Maintain current relationship and monitoring practices',
-            '🏆 Consider this supplier for additional business opportunities',
-            '📚 Use as benchmark for other supplier evaluations',
-            '🤝 Explore strategic partnership opportunities'
+            '✅ Maintain current cadence; keep monthly KPI pulse checks',
+            '🏆 Consider allocating additional volume based on capacity',
+            '📚 Use this supplier as a benchmark across the category',
+            '🤝 Explore partnership initiatives (co-forecasting, JIT)'
         ])
     
+    # Tailor to capabilities
+    if capabilities.get('route_helpers_ok'):
+        recommendations.append('🧭 Evaluate multi-route strategy using route risk signals')
+    if capabilities.get('realtime_enabled'):
+        recommendations.append('🔔 Configure automated alerts for weather/geopolitical spikes')
+    else:
+        recommendations.append('🛠️ Consider enabling live signals to catch emerging risks sooner')
+
+    # Variation to avoid sameness
+    try:
+        variants = [
+            '🤝 Launch joint Kaizen workshops with supplier',
+            '📉 Lock in hedging or indexed pricing to reduce volatility',
+            '🗺️ Qualify a secondary supplier in a different region',
+        ]
+        recommendations.append(variants[v_idx])
+    except Exception:
+        pass
+
     return recommendations
+
+def generate_communication_plan(risk_category: str, capabilities: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Return a simple communication + schedule plan for the team."""
+    capabilities = capabilities or {}
+    if risk_category == 'High':
+        frequency = 'Daily standup + weekly exec update'
+    elif risk_category == 'Medium':
+        frequency = 'Twice-weekly check-in + bi-weekly management update'
+    else:
+        frequency = 'Weekly check-in + monthly summary'
+
+    channels = ['Email summary', 'Slack/Teams channel', 'Dashboard link']
+    if capabilities.get('realtime_enabled'):
+        channels.append('Automated alert feed')
+
+    schedule = [
+        'Kickoff: Align owners and timelines',
+        'Checkpoints: Track KPIs and blockers',
+        'Review: Adjust plan based on signals',
+    ]
+    return {
+        'frequency': frequency,
+        'channels': channels,
+        'schedule': schedule,
+    }
+
+@app.route('/api/feedback', methods=['POST'])
+def record_feedback():
+    """Record user feedback on an action's effectiveness to enable continuous learning.
+
+    Expected JSON:
+    {
+      "context_type": "supplier" | "route",
+      "context_key": "Name" or "Origin->Destination",
+      "action_text": "...",
+      "outcome": "effective" | "ineffective" | "skipped"
+      "org": "acme-inc" // optional org namespace to aggregate learnings
+    }
+    """
+    try:
+        data = request.get_json() or {}
+        ctx_type = str(data.get('context_type') or 'supplier')
+        ctx_key = str(data.get('context_key') or '').strip()
+        action_text = str(data.get('action_text') or '').strip()
+        outcome = str(data.get('outcome') or '').strip().lower()
+        org = str(data.get('org') or '').strip() or None
+        if not ctx_key or not action_text or outcome not in ('effective', 'ineffective', 'skipped'):
+            return jsonify({'success': False, 'error': 'context_key, action_text, and valid outcome are required'}), 400
+        if outcome in ('effective', 'ineffective'):
+            record_action_feedback(ctx_key, action_text, outcome, org)
+        return jsonify({'success': True, 'org': org})
+    except Exception as e:
+        logger.error(f"Feedback error: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 def generate_next_steps(risk_category):
     """Generate immediate next steps"""
@@ -2064,8 +2757,17 @@ def chat_analyze():
             return jsonify({'success': False, 'error': 'No message provided'}), 400
 
         message = data['message'].strip()
-        # Fast mode default ON for snappy UX; can be disabled via fast=false
-        fast = True if data.get('fast') is None else bool(data.get('fast'))
+        # Optional organization namespace for aggregated learning
+        org = None
+        try:
+            raw_org = data.get('org')
+            if isinstance(raw_org, str) and raw_org.strip():
+                org = raw_org.strip()
+        except Exception:
+            org = None
+        # Fast mode is disabled to provide full, comprehensive responses in a single message
+        # (Override any client-provided fast flag to ensure full detail is returned.)
+        fast = False
         history = data.get('history') or []
         try:
             turn_index = len([h for h in history if isinstance(h, dict) and h.get('type') in ('user', 'assistant')])
@@ -2117,6 +2819,7 @@ def chat_analyze():
                         analysis_type='supplier_analysis',
                         extracted_info=None,
                         turn_index=len(session.get('history', [])),
+                        org=org,
                     )
                     if isinstance(enhanced, dict):
                         enhanced.setdefault('success', True)
@@ -2334,10 +3037,10 @@ def chat_analyze():
                 suppliers = _clean_names(list(ctx.get('suppliers', {}).keys()))
                 routes = _clean_names(list(ctx.get('routes', {}).keys()))
                 if not suppliers and not routes:
-                    reply = "I don't have any saved contexts yet. Start with a supplier or route analysis."
+                    reply = "I don't have any saved routes yet. Start with a route analysis."
                     suggestions = [
-                        'Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs',
-                        'Route Mumbai to Singapore, monsoon season concerns'
+                        'Route from India to China',
+                        'Ship from Mumbai to Singapore'
                     ]
                 else:
                     parts = []
@@ -2388,6 +3091,7 @@ def chat_analyze():
                 'latency_ms': int((time.perf_counter() - t0) * 1000),
                 'applied_think_ms': applied_think_ms,
                 'session_id': session_id,
+                'profile_context': {'context_key': prof_key, 'org': org} if (prof_key or org) else None,
             }
             try:
                 sess_hist = session.get('history', [])
@@ -2555,11 +3259,11 @@ def chat_analyze():
             not enriched_supplier_data.get('supplier_name') or
             enriched_supplier_data.get('supplier_name') in ('Unknown Company', 'Unknown')
         )
+        # Always incorporate a normalized message token to improve uniqueness across similar payloads
         fp_payload = {
             'data': enriched_supplier_data,
             'analysis_type': analysis_type,
-            # If extraction confidence is low, incorporate a light-normalized message to avoid cache collisions
-            'q': re.sub(r'\s+', ' ', message.strip().lower()) if low_confidence else None,
+            'q': re.sub(r'\s+', ' ', message.strip().lower()) if message else '',
         }
         fp = _fingerprint_payload(fp_payload)
         enriched_json = json.dumps(enriched_supplier_data, sort_keys=True, separators=(",", ":"))
@@ -2642,7 +3346,22 @@ def chat_analyze():
             rme = compute_risk_management_estimate(kw, float(prediction_result.get('risk_score', 0)), prediction_result.get('risk_category', 'Medium'))
             # Build compact previews so UI does not need to switch immediately
             compact_plan = []
-            for a in generate_action_plan(enriched_supplier_data, prediction_result)[:2]:
+            prof_key = _context_key_for_profile(analysis_type, enriched_supplier_data, route_metadata)
+            # Merge org + context profile to shape even the fast preview
+            merged_profile = None
+            try:
+                context_profile = load_profile(prof_key, org) if prof_key else None
+                org_profile = load_org_profile(org) if org else None
+                if context_profile or org_profile:
+                    merged_profile = {'actions': {'effective': {}, 'ineffective': {}, 'recommended_counts': {}}}
+                    for prof in [org_profile or {}, context_profile or {}]:
+                        acts = (prof.get('actions') or {}) if isinstance(prof, dict) else {}
+                        for k, mp in [('effective', acts.get('effective', {})), ('ineffective', acts.get('ineffective', {})), ('recommended_counts', acts.get('recommended_counts', {}))]:
+                            for a_text, cnt in (mp or {}).items():
+                                merged_profile['actions'][k][a_text] = int(merged_profile['actions'][k].get(a_text, 0)) + int(cnt or 0)
+            except Exception:
+                merged_profile = None
+            for a in generate_action_plan(enriched_supplier_data, prediction_result, profile=merged_profile, keywords=kw, context_key=prof_key)[:2]:
                 compact_plan.append({
                     'priority': a.get('priority'),
                     'action': a.get('action'),
@@ -2756,6 +3475,13 @@ def chat_analyze():
                 sess_hist.append({'type': 'assistant', 'summary': minimal.get('reply'), 'analysis_type': analysis_type, 'score': float(prediction_result.get('risk_score', 0))})
                 session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
                 _save_session_to_disk(session_id, session)
+                # Record interaction for continuous learning
+                try:
+                    prof_key = _context_key_for_profile(analysis_type, enriched_supplier_data, route_metadata)
+                    if prof_key:
+                        record_interaction(prof_key, prediction_result, org)
+                except Exception:
+                    pass
             except Exception:
                 pass
             return jsonify(minimal)
@@ -2768,6 +3494,7 @@ def chat_analyze():
             analysis_type=analysis_type,
             extracted_info=extracted.get('extracted_info') if isinstance(extracted, dict) else None,
             turn_index=turn_index,
+            org=org,
         )
         if isinstance(enhanced, dict):
             enhanced.setdefault('success', True)
@@ -2784,13 +3511,19 @@ def chat_analyze():
                 }
             }
             enhanced['session_id'] = session_id
-            enhanced['memory'] = {'used': memory_used, 'filled_fields': memory_fields}
-            # Attach visualization if requested
             try:
-                if re.search(r"\b(chart|graph|visualization|visualisation|visualize|visualise|pie|bar|plot)\b", message, flags=re.IGNORECASE):
-                    vis = build_visualization_config(enriched_supplier_data, prediction_result, message)
-                    if vis:
-                        enhanced['visualization'] = vis
+                prof_key = _context_key_for_profile(analysis_type, enriched_supplier_data, route_metadata)
+                if prof_key or org:
+                    enhanced['profile_context'] = {'context_key': prof_key, 'org': org}
+            except Exception:
+                pass
+            enhanced['memory'] = {'used': memory_used, 'filled_fields': memory_fields}
+            # Always attach a visualization for full analysis; default to line chart on the client
+            try:
+                vis = build_visualization_config(enriched_supplier_data, prediction_result, message)
+                if vis:
+                    # Do not force here; client defaults to line for full responses if type missing
+                    enhanced['visualization'] = vis
             except Exception:
                 pass
         # Update session memory after responding
@@ -2838,6 +3571,13 @@ def chat_analyze():
                 sess_hist.append({'type': 'assistant', 'summary': enhanced.get('reply'), 'analysis_type': analysis_type, 'score': float(prediction_result.get('risk_score', 0))})
             session['history'] = sess_hist[-MAX_SESSION_HISTORY:]
             _save_session_to_disk(session_id, session)
+            # Record interaction for continuous learning
+            try:
+                prof_key = _context_key_for_profile(analysis_type, enriched_supplier_data, route_metadata)
+                if prof_key:
+                    record_interaction(prof_key, prediction_result, org)
+            except Exception:
+                pass
         except Exception:
             pass
         _maybe_sleep_to_target(t0)
