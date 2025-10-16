@@ -22,6 +22,23 @@ import uuid
 import math
 from typing import Optional, Dict, Any, List
 
+# Import real-world data functions
+try:
+    from real_world_data import (
+        get_company_data, 
+        calculate_route_risk_adjustments, 
+        apply_company_risk_profile,
+        is_real_company,
+        get_all_company_names
+    )
+except ImportError:
+    # Fallback functions if real_world_data module is not available
+    def get_company_data(name): return None
+    def calculate_route_risk_adjustments(origin, dest): return {}
+    def apply_company_risk_profile(data, name): return data
+    def is_real_company(name): return False
+    def get_all_company_names(): return []
+
 app = Flask(__name__)
 CORS(app)
 
@@ -582,14 +599,151 @@ def extract_route_info(message):
     if match:
         origin = match.group(1).strip()
         destination = match.group(2).strip()
-        # You can expand this logic to extract more details as needed
+        
+        # Generate basic supplier data for route-based analysis
+        supplier_data = {
+            'supplier_id': generate_supplier_id(),
+            'supplier_name': 'Route Shipping Analysis',
+            'country': 'Multi-Country',
+            'supplier_tier': 'Tier_2',
+            'financial_health_score': 75.0,
+            'delivery_performance': 70.0,
+            'quality_score': 80.0,
+            'price_volatility': 4.0,
+            'geopolitical_risk': 3.0,
+            'weather_impact_score': 3.0,
+            'lead_time_days': 35.0,
+            'inventory_turnover': 6.0
+        }
+        
         return {
             'success': True,
-            'route_detected': True,
-            'origin': origin,
-            'destination': destination
+            'data': supplier_data,
+            'route_metadata': {
+                'route_detected': True,
+                'origin': origin,
+                'destination': destination
+            },
+            'analysis_type': 'route_analysis'
         }
     return None
+
+def extract_real_world_shipping_info(message):
+    """
+    Enhanced extraction function that handles real-world companies and shipping routes.
+    Combines company recognition with route analysis for realistic risk assessment.
+    """
+    try:
+        # Check for route-based analysis first
+        route_match = ROUTE_PATTERN.search(message)
+        origin = None
+        destination = None
+        if route_match:
+            origin = route_match.group(1).strip()
+            destination = route_match.group(2).strip()
+        
+        # Extract company name with enhanced patterns
+        company_name = None
+        for pattern in NAME_PATTERNS:
+            match = pattern.search(message)
+            if match:
+                extracted_name = match.group(1).strip()
+                # Check if it's a real company
+                if is_real_company(extracted_name):
+                    company_name = extracted_name
+                    break
+                # Store as fallback if no real company found
+                if not company_name:
+                    company_name = extracted_name
+        
+        # Get base supplier data
+        if company_name and is_real_company(company_name):
+            # Use real company data
+            company_data = get_company_data(company_name)
+            supplier_data = {
+                'supplier_id': generate_supplier_id(),
+                'supplier_name': company_data['official_name'],
+                'country': company_data['headquarters'],
+                'supplier_tier': company_data['supplier_tier'],
+                'financial_health_score': company_data['financial_health_score'],
+                'delivery_performance': company_data['delivery_performance'],
+                'quality_score': company_data['quality_score'],
+                'price_volatility': company_data['price_volatility'],
+                'geopolitical_risk': company_data['geopolitical_risk'],
+                'weather_impact_score': company_data['weather_impact_score'],
+                'lead_time_days': company_data['lead_time_days'],
+                'inventory_turnover': company_data['inventory_turnover']
+            }
+        else:
+            # Fall back to generic extraction
+            fallback_result = extract_supplier_info(message)
+            if fallback_result and fallback_result.get('success'):
+                return fallback_result
+            else:
+                # Create basic supplier data
+                supplier_data = {
+                    'supplier_id': generate_supplier_id(),
+                    'supplier_name': company_name or 'Unknown Company',
+                    'country': 'USA',
+                    'supplier_tier': 'Tier_2',
+                    'financial_health_score': 60.0,
+                    'delivery_performance': 75.0,
+                    'quality_score': 80.0,
+                    'price_volatility': 3.0,
+                    'geopolitical_risk': 3.0,
+                    'weather_impact_score': 3.0,
+                    'lead_time_days': 30.0,
+                    'inventory_turnover': 8.0
+                }
+        
+        # Apply route-based adjustments if route detected
+        route_metadata = None
+        if origin and destination:
+            route_adjustments = calculate_route_risk_adjustments(origin, destination)
+            
+            # Apply adjustments to supplier data
+            supplier_data['geopolitical_risk'] += route_adjustments.get('geopolitical_risk', 0)
+            supplier_data['weather_impact_score'] += route_adjustments.get('weather_impact', 0)
+            supplier_data['lead_time_days'] += route_adjustments.get('lead_time_modifier', 0)
+            
+            # Adjust delivery performance based on route
+            delivery_adjustment = route_adjustments.get('delivery_modifier', 0)
+            if delivery_adjustment > 0:
+                supplier_data['delivery_performance'] = max(10, supplier_data['delivery_performance'] - delivery_adjustment * 2)
+            elif delivery_adjustment < 0:
+                supplier_data['delivery_performance'] = min(100, supplier_data['delivery_performance'] + abs(delivery_adjustment) * 3)
+            
+            # Ensure values stay within valid ranges
+            supplier_data['geopolitical_risk'] = max(1.0, min(10.0, supplier_data['geopolitical_risk']))
+            supplier_data['weather_impact_score'] = max(1.0, min(10.0, supplier_data['weather_impact_score']))
+            supplier_data['lead_time_days'] = max(5.0, min(120.0, supplier_data['lead_time_days']))
+            supplier_data['delivery_performance'] = max(10.0, min(100.0, supplier_data['delivery_performance']))
+            
+            route_metadata = {
+                'route_detected': True,
+                'origin': origin,
+                'destination': destination,
+                'adjustments_applied': route_adjustments
+            }
+        
+        return {
+            'success': True,
+            'data': supplier_data,
+            'route_metadata': route_metadata,
+            'analysis_type': 'route_analysis' if route_metadata else 'supplier_analysis',
+            'extracted_info': {
+                'company': supplier_data['supplier_name'],
+                'location': supplier_data['country'],
+                'tier': supplier_data['supplier_tier'],
+                'is_real_company': is_real_company(company_name) if company_name else False,
+                'route': f"{origin} to {destination}" if origin and destination else None
+            }
+        }
+        
+    except Exception as e:
+        logger.error(f"Error in enhanced extraction: {str(e)}")
+        # Fall back to basic extraction
+        return extract_supplier_info(message)
 
 def extract_supplier_info(message):
     """
@@ -1770,9 +1924,11 @@ def chat_analyze():
 
             # Default small-talk responses (greeting/help/etc.)
             suggestions = [
-                'Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs',
-                'Route Mumbai to Singapore, monsoon season concerns',
-                'Evaluate ManufacturingPlus in India, financial issues but quality products'
+                'Analyze Samsung shipping from Seoul to Japan',
+                'Evaluate Xiaomi supplier risk from China to USA',
+                'Check Apple supply chain from Chennai to California',
+                'Tesla shipping route from Shanghai to Germany',
+                'Amazon logistics from Mumbai to Singapore'
             ]
             reply_map = {
                 'greeting': "Hi! I can assess supplier or route risks. Tell me a supplier name and a few details (location, quality, delivery, costs), or describe a route (from → to, cargo, season).",
@@ -1809,7 +1965,8 @@ def chat_analyze():
             except Exception as e:
                 logger.error(f"Extraction service error: {e}")
         if not extracted:
-            extracted = extract_supplier_info(message)
+            # Use enhanced real-world extraction
+            extracted = extract_real_world_shipping_info(message)
 
         t_extract_end = time.perf_counter()
 
