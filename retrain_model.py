@@ -30,15 +30,15 @@ def create_basic_model():
         
         data = {
             'country': np.random.choice(['USA', 'China', 'Germany', 'India', 'Japan'], n_samples),
-            'supplier_tier': np.random.choice(['Tier 1', 'Tier 2', 'Tier 3'], n_samples),
-            'annual_volume': np.random.uniform(100000, 10000000, n_samples),
+            'supplier_tier': np.random.choice(['Tier_1', 'Tier_2', 'Tier_3'], n_samples),
+            'financial_health_score': np.random.uniform(60, 100, n_samples),
             'delivery_performance': np.random.uniform(75, 100, n_samples),
             'quality_score': np.random.uniform(70, 100, n_samples),
-            'financial_health': np.random.uniform(60, 100, n_samples),
+            'price_volatility': np.random.uniform(0, 20, n_samples),
             'geopolitical_risk': np.random.uniform(0, 30, n_samples),
-            'weather_risk': np.random.uniform(0, 25, n_samples),
-            'lead_time': np.random.uniform(5, 60, n_samples),
-            'price_volatility': np.random.uniform(0, 20, n_samples)
+            'weather_impact_score': np.random.uniform(0, 25, n_samples),
+            'lead_time_days': np.random.uniform(5, 60, n_samples),
+            'inventory_turnover': np.random.uniform(2, 15, n_samples)
         }
         
         df = pd.DataFrame(data)
@@ -47,9 +47,9 @@ def create_basic_model():
         df['risk_score'] = (
             (100 - df['delivery_performance']) * 0.3 +
             (100 - df['quality_score']) * 0.2 +
-            (100 - df['financial_health']) * 0.2 +
+            (100 - df['financial_health_score']) * 0.2 +
             df['geopolitical_risk'] * 0.1 +
-            df['weather_risk'] * 0.1 +
+            df['weather_impact_score'] * 0.1 +
             df['price_volatility'] * 0.1
         )
         df['risk_score'] = np.clip(df['risk_score'], 0, 100)
@@ -62,15 +62,28 @@ def create_basic_model():
     
     # Prepare features
     feature_columns = [
-        'annual_volume', 'delivery_performance', 'quality_score', 
-        'financial_health', 'geopolitical_risk', 'weather_risk',
-        'lead_time', 'price_volatility'
+        'financial_health_score', 'delivery_performance', 'quality_score', 
+        'price_volatility', 'geopolitical_risk', 'weather_impact_score',
+        'lead_time_days', 'inventory_turnover'
     ]
     
     # Ensure columns exist
     for col in feature_columns:
         if col not in df.columns:
-            df[col] = np.random.uniform(0, 100, len(df))
+            if col == 'financial_health_score':
+                df[col] = np.random.uniform(60, 100, len(df))
+            elif col == 'delivery_performance':
+                df[col] = np.random.uniform(75, 100, len(df))
+            elif col == 'quality_score':
+                df[col] = np.random.uniform(70, 100, len(df))
+            elif col == 'weather_impact_score':
+                df[col] = np.random.uniform(0, 25, len(df))
+            elif col == 'lead_time_days':
+                df[col] = np.random.uniform(5, 60, len(df))
+            elif col == 'inventory_turnover':
+                df[col] = np.random.uniform(2, 15, len(df))
+            else:
+                df[col] = np.random.uniform(0, 100, len(df))
     
     if 'country' not in df.columns:
         df['country'] = np.random.choice(['USA', 'China', 'Germany'], len(df))

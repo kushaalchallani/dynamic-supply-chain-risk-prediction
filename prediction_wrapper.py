@@ -67,24 +67,25 @@ class CustomDataPredictor:
         Maps web app feature names to model feature names
         """
         try:
-            # Map web app features to model features
+            # Map web app features to model features (new feature names)
             feature_mapping = {
-                'financial_health_score': 'financial_health',
-                'inventory_turnover': 'annual_volume',
-                'lead_time_days': 'lead_time',
-                'weather_impact_score': 'weather_risk'
+                # These are already in the correct format
+                'financial_health_score': 'financial_health_score',
+                'inventory_turnover': 'inventory_turnover',
+                'lead_time_days': 'lead_time_days',
+                'weather_impact_score': 'weather_impact_score'
             }
             
-            # Create base feature dict with defaults
+            # Create base feature dict with defaults (new feature names)
             model_features = {
-                'annual_volume': 1000000.0,
+                'financial_health_score': 75.0,
                 'delivery_performance': 85.0,
                 'quality_score': 80.0,
-                'financial_health': 75.0,
+                'price_volatility': 8.0,
                 'geopolitical_risk': 15.0,
-                'weather_risk': 10.0,
-                'lead_time': 20.0,
-                'price_volatility': 8.0
+                'weather_impact_score': 10.0,
+                'lead_time_days': 20.0,
+                'inventory_turnover': 5.0
             }
             
             # Update with mapped input data
