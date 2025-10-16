@@ -116,6 +116,18 @@
             </div>
         </div>
 
+        <!-- Sample Risk Trend Chart (from /api/sample-data) -->
+        <div class="card mt-4">
+            <div class="card-header d-flex align-items-center justify-content-between">
+                <h5 class="mb-0"><i class="fas fa-chart-line me-2"></i>Sample Supplier Metrics</h5>
+                <small class="text-muted">Live from /api/sample-data</small>
+            </div>
+            <div class="card-body" style="height: 360px;">
+                <div id="sampleMetricsStatus" class="text-muted mb-2">Loading chart…</div>
+                <canvas id="sampleMetricsChart"></canvas>
+            </div>
+        </div>
+
         <!-- Getting Started -->
         {% if not model_loaded %}
         <div class="alert alert-info mt-4">
@@ -130,4 +142,87 @@
         {% endif %}
     </div>
 </div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+// Render a simple Chart.js line chart using /api/sample-data
+document.addEventListener('DOMContentLoaded', async () => {
+    try {
+            const resp = await fetch('{{ url_for("get_sample_data") }}');
+        const data = await resp.json();
+            if (!data || !data.success) {
+                document.getElementById('sampleMetricsStatus').textContent = 'No data available (API returned error).';
+                return;
+            }
+        const samples = Array.isArray(data.samples) ? data.samples : [];
+            if (!samples.length) {
+                document.getElementById('sampleMetricsStatus').textContent = 'No sample rows found.';
+                return;
+            }
+
+        const labels = samples.map(s => s.supplier_name);
+        const financial = samples.map(s => s.financial_health_score);
+        const delivery = samples.map(s => s.delivery_performance);
+        const quality = samples.map(s => s.quality_score);
+
+        const ctx = document.getElementById('sampleMetricsChart').getContext('2d');
+            // Ensure Chart.js is loaded
+            if (!window.Chart) {
+                document.getElementById('sampleMetricsStatus').textContent = 'Chart.js not loaded.';
+                return;
+            }
+            new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels,
+                datasets: [
+                    {
+                        label: 'Financial Health',
+                        data: financial,
+                        borderColor: 'rgba(54, 162, 235, 1)',
+                        backgroundColor: 'rgba(54, 162, 235, 0.15)',
+                        tension: 0.25,
+                        fill: true,
+                    },
+                    {
+                        label: 'Delivery Performance',
+                        data: delivery,
+                        borderColor: 'rgba(255, 159, 64, 1)',
+                        backgroundColor: 'rgba(255, 159, 64, 0.15)',
+                        tension: 0.25,
+                        fill: true,
+                    },
+                    {
+                        label: 'Quality Score',
+                        data: quality,
+                        borderColor: 'rgba(75, 192, 192, 1)',
+                        backgroundColor: 'rgba(75, 192, 192, 0.15)',
+                        tension: 0.25,
+                        fill: true,
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                interaction: { mode: 'index', intersect: false },
+                plugins: {
+                    legend: { position: 'bottom' },
+                    tooltip: { enabled: true }
+                },
+                scales: {
+                    y: { beginAtZero: true, suggestedMax: 100 },
+                    x: { ticks: { autoSkip: false, maxRotation: 45, minRotation: 0 } }
+                }
+                    }
+        });
+                document.getElementById('sampleMetricsStatus').textContent = '';
+    } catch (e) {
+        console.warn('Chart init failed', e);
+                const el = document.getElementById('sampleMetricsStatus');
+                if (el) el.textContent = 'Failed to render chart. See console for details.';
+    }
+});
+</script>
 {% endblock %}

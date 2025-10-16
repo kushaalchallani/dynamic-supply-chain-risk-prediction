@@ -445,10 +445,74 @@ function addAIResponse(response) {
             </div>
             <div class="message-content">
                 ${content}
+                ${response && response.visualization ? `
+                <div class="response-section" style="margin-top: 1rem;">
+                    <h4 class="section-title">
+                        <i class="fas fa-chart-pie"></i> ${escapeHtml(String(response.visualization.title || 'Visualization'))}
+                    </h4>
+                    <div class="chart-container" style="position: relative; height: 280px; margin-top: 0.5rem;">
+                        <canvas></canvas>
+                    </div>
+                    ${response.visualization.explanation ? `<div class="chart-explainer" style="color:#6b7280; font-size: 0.9rem; margin-top: 0.5rem;">${escapeHtml(String(response.visualization.explanation))}</div>` : ''}
+                </div>` : ''}
             </div>
         `;
         // Bind example buttons within this message only (avoid global double-handling)
         bindExampleButtonsWithin(messageDiv);
+
+        // If there is a visualization payload, render it via Chart.js
+        try {
+            if (response && response.visualization && window.Chart) {
+                const container = messageDiv.querySelector('.chart-container');
+                const canvas = container ? container.querySelector('canvas') : null;
+                if (canvas) {
+                    const ctx = canvas.getContext('2d');
+                    const vis = response.visualization;
+                    const type = (vis.type || 'pie').toLowerCase();
+                    const labels = Array.isArray(vis.labels) ? vis.labels : [];
+                    const data = Array.isArray(vis.data) ? vis.data : [];
+                    const palette = [
+                        '#3b82f6','#ef4444','#10b981','#f59e0b','#8b5cf6','#06b6d4','#f472b6'
+                    ];
+                    const colors = labels.map((_, i) => palette[i % palette.length]);
+                    const common = {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        plugins: {
+                            legend: { position: 'bottom' },
+                            tooltip: { callbacks: { label: (ctx) => {
+                                const v = ctx.parsed;
+                                const u = vis.unit ? ` ${vis.unit}` : '';
+                                const l = labels[ctx.dataIndex] || '';
+                                return `${l}: ${typeof v === 'number' ? v : ''}${u}`;
+                            }}}
+                        },
+                        scales: (type === 'bar' || type === 'line') ? {
+                            y: { beginAtZero: true, suggestedMax: 100 }
+                        } : {}
+                    };
+                    const chartCfg = {
+                        type: (type === 'line') ? 'line' : (type === 'bar' ? 'bar' : 'pie'),
+                        data: {
+                            labels,
+                            datasets: [{
+                                label: vis.title || 'Risk Contributors',
+                                data,
+                                backgroundColor: (type === 'bar' || type === 'line') ? colors[0] : colors,
+                                borderColor: (type === 'line') ? colors[0] : undefined,
+                                borderWidth: (type === 'line') ? 2 : 1,
+                                fill: type === 'line'
+                            }]
+                        },
+                        options: common
+                    };
+                    // eslint-disable-next-line no-new
+                    new Chart(ctx, chartCfg);
+                }
+            }
+        } catch (chartErr) {
+            console.warn('Chart rendering failed:', chartErr);
+        }
     } catch (err) {
         console.error('Error rendering AI response:', err, response);
         // Safe fallback: try minimal fast rendering if available

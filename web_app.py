@@ -1959,6 +1959,102 @@ def get_escalation_triggers(risk_category):
             'Major financial events'
         ]
 
+def build_visualization_config(enriched_supplier_data: Dict[str, Any], prediction_result: Dict[str, Any], message: str) -> Optional[Dict[str, Any]]:
+    """Build a lightweight visualization config representing risk contributors.
+
+    Returns a dict with fields compatible with Chart.js rendering on the client:
+    {
+      'type': 'pie' | 'bar',
+      'title': str,
+      'labels': [str, ...],
+      'data': [number, ...],
+      'unit': str,
+      'explanation': str
+    }
+
+    This function uses available numeric inputs as proxies for contribution magnitudes.
+    """
+    try:
+        if not isinstance(enriched_supplier_data, dict):
+            return None
+
+        # Decide chart type from the user's request
+        chart_type = 'pie'
+        try:
+            low_msg = (message or '').lower()
+            if any(w in low_msg for w in ['bar chart', 'bar graph', 'bar plot']):
+                chart_type = 'bar'
+            elif 'pie' in low_msg:
+                chart_type = 'pie'
+            elif any(w in low_msg for w in ['line chart', 'line graph', 'line plot']):
+                chart_type = 'line'
+        except Exception:
+            pass
+
+        # Extract feature-like magnitudes; map "good-is-high" scores to risk by inversion
+        def _float(v, d=0.0):
+            try:
+                return float(v)
+            except Exception:
+                return float(d)
+
+        delivery_perf = _float(enriched_supplier_data.get('delivery_performance', enriched_supplier_data.get('on_time_delivery', 0.0)))
+        quality_score = _float(enriched_supplier_data.get('quality_score', 0.0))
+        financial_health = _float(enriched_supplier_data.get('financial_health_score', enriched_supplier_data.get('financial_health', 0.0)))
+        geopolitics = _float(enriched_supplier_data.get('geopolitical_risk', 0.0))
+        weather = _float(enriched_supplier_data.get('weather_impact_score', enriched_supplier_data.get('weather_risk', 0.0)))
+        lead_time = _float(enriched_supplier_data.get('lead_time_days', enriched_supplier_data.get('lead_time', 0.0)))
+        price_vol = _float(enriched_supplier_data.get('price_volatility', 0.0))
+
+        # Convert to risk-oriented contributions (0..100-ish)
+        contribs = [
+            ('Geopolitical risk', max(0.0, min(100.0, geopolitics))),
+            ('Weather impact', max(0.0, min(100.0, weather))),
+            ('Delivery issues', max(0.0, min(100.0, 100.0 - delivery_perf))),
+            ('Quality issues', max(0.0, min(100.0, 100.0 - quality_score))),
+            ('Financial health', max(0.0, min(100.0, 100.0 - financial_health))),
+            # Lead time: rough scale to 0..100 (cap at 60 days)
+            ('Lead time', max(0.0, min(100.0, (lead_time / 60.0) * 100.0))),
+            # Price volatility often 0..10; scale to 0..100
+            ('Price volatility', max(0.0, min(100.0, price_vol * 10.0))),
+        ]
+
+        # Keep only non-trivial contributions
+        contribs = [(k, v) for (k, v) in contribs if v and v > 0.1]
+        if not contribs:
+            return None
+
+        # Sort descending and take top 7 to avoid clutter
+        contribs.sort(key=lambda kv: kv[1], reverse=True)
+        contribs = contribs[:7]
+
+        total = sum(v for _, v in contribs)
+        if total <= 0:
+            return None
+
+        # Convert to percentages for a pie; for bar/line keep normalized to 0..100
+        if chart_type == 'pie':
+            labels = [k for k, _ in contribs]
+            data = [round((v / total) * 100.0, 1) for _, v in contribs]
+            unit = '% of risk'
+            title = 'Top Risk Contributors'
+        else:
+            labels = [k for k, _ in contribs]
+            data = [round(v, 1) for _, v in contribs]
+            unit = 'relative risk (0–100)'
+            title = 'Risk Contribution by Factor'
+
+        return {
+            'type': chart_type,
+            'title': title,
+            'labels': labels,
+            'data': data,
+            'unit': unit,
+            'explanation': 'Estimated from current metrics; higher values indicate larger risk contribution.'
+        }
+    except Exception:
+        return None
+
 @app.route('/api/chat', methods=['POST'])
 def chat_analyze():
     """Unified chat analysis endpoint (supplier or route)."""
@@ -2603,6 +2699,14 @@ def chat_analyze():
                 'session_id': session_id,
                 'memory': {'used': memory_used, 'filled_fields': memory_fields},
             }
+            # If the user asked for a visualization, attach a simple chart config
+            try:
+                if re.search(r"\b(chart|graph|visualization|visualisation|visualize|visualise|pie|bar|plot)\b", message, flags=re.IGNORECASE):
+                    vis = build_visualization_config(enriched_supplier_data, prediction_result, message)
+                    if vis:
+                        minimal['visualization'] = vis
+            except Exception:
+                pass
             # Update session memory after responding
             try:
                 session['last_supplier_data'] = enriched_supplier_data
@@ -2681,6 +2785,14 @@ def chat_analyze():
             }
             enhanced['session_id'] = session_id
             enhanced['memory'] = {'used': memory_used, 'filled_fields': memory_fields}
+            # Attach visualization if requested
+            try:
+                if re.search(r"\b(chart|graph|visualization|visualisation|visualize|visualise|pie|bar|plot)\b", message, flags=re.IGNORECASE):
+                    vis = build_visualization_config(enriched_supplier_data, prediction_result, message)
+                    if vis:
+                        enhanced['visualization'] = vis
+            except Exception:
+                pass
         # Update session memory after responding
         try:
             session['last_supplier_data'] = enriched_supplier_data
