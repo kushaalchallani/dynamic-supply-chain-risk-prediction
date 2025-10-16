@@ -12,7 +12,7 @@ const CHAT_CONFIG = {
     VOICE_TIMEOUT: 30000,
     THINK_MS_DEFAULT: 800,
     REMEMBER_DEFAULT: true,
-    FAST_MODE_DEFAULT: true
+    FAST_MODE_DEFAULT: false
 };
 
 // API Endpoints
@@ -43,6 +43,8 @@ const voiceRecording = document.getElementById('voiceRecording');
 const stopRecording = document.getElementById('stopRecording');
 const chatStatus = document.getElementById('chatStatus');
 const typingLabelEl = document.querySelector('#typingIndicator .typing-label span');
+// Optional org namespace input
+const orgInput = document.getElementById('orgNamespace');
 
 // Modal Elements
 const suggestionsPanel = document.getElementById('suggestionsPanel');
@@ -103,6 +105,13 @@ function initializeChatbot() {
     }, 500);
     
     console.log('✅ Chatbot initialized successfully');
+}
+
+function getOrgNamespace() {
+    try {
+        const v = orgInput && typeof orgInput.value === 'string' ? orgInput.value.trim() : '';
+        return v || null;
+    } catch { return null; }
 }
 
 /**
@@ -248,6 +257,7 @@ async function handleMessageSubmit(event) {
  */
 async function processMessage(message) {
     isProcessing = true;
+    const startTime = performance.now(); // Track start time
     
     try {
         // Show typing indicator
@@ -287,6 +297,7 @@ async function processMessage(message) {
                 think_ms: CHAT_CONFIG.THINK_MS_DEFAULT,
                 fast: CHAT_CONFIG.FAST_MODE_DEFAULT,
                 use_live: true,
+                org: getOrgNamespace(),
                 // Send a compact recent history window for context (last 6 turns)
                 history: messageHistory.slice(-6).map(h => ({
                     type: h.type,
@@ -313,6 +324,11 @@ async function processMessage(message) {
             setTypingLabel('Fetching live data…');
         }
         console.log('📥 Received AI response:', result);
+        
+        // Calculate response time
+        const endTime = performance.now();
+        const responseTime = Math.round(endTime - startTime);
+        result.client_response_time_ms = responseTime; // Add to result object
         
     // Hide typing indicator
     hideTyping();
@@ -468,7 +484,8 @@ function addAIResponse(response) {
                 if (canvas) {
                     const ctx = canvas.getContext('2d');
                     const vis = response.visualization;
-                    const type = (vis.type || 'pie').toLowerCase();
+                    // Always default initial render to line chart
+                    let type = 'line';
                     const labels = Array.isArray(vis.labels) ? vis.labels : [];
                     const data = Array.isArray(vis.data) ? vis.data : [];
                     const palette = [
@@ -492,7 +509,7 @@ function addAIResponse(response) {
                         } : {}
                     };
                     const chartCfg = {
-                        type: (type === 'line') ? 'line' : (type === 'bar' ? 'bar' : 'pie'),
+                        type: (type === 'bar' || type === 'pie' || type === 'line') ? type : 'line',
                         data: {
                             labels,
                             datasets: [{
@@ -507,7 +524,78 @@ function addAIResponse(response) {
                         options: common
                     };
                     // eslint-disable-next-line no-new
-                    new Chart(ctx, chartCfg);
+                    let chartInstance = new Chart(ctx, chartCfg);
+
+                    // Add quick chart type toggles (pie/bar) for interactivity
+                    const toggles = document.createElement('div');
+                    toggles.className = 'chart-toggles';
+                    toggles.style.textAlign = 'center';
+                    toggles.style.marginTop = '0.5rem';
+                    toggles.innerHTML = `
+                        <button class=\"example-btn\" data-chart=\"bar\" style=\"margin-right:0.25rem;\">Show Bar</button>
+                        <button class=\"example-btn\" data-chart=\"pie\" style=\"margin-right:0.25rem;\">Show Pie</button>
+                        <button class=\"example-btn\" data-chart=\"scatter\">Show Scatter</button>
+                    `;
+                    container.parentElement.appendChild(toggles);
+
+                    toggles.querySelectorAll('button[data-chart]').forEach(btn => {
+                        if (btn.dataset.bound === '1') return;
+                        btn.dataset.bound = '1';
+                        btn.addEventListener('click', () => {
+                            const mode = btn.getAttribute('data-chart');
+                            try {
+                                chartInstance.destroy();
+                            } catch {}
+                            let cfg;
+                            if (mode === 'scatter') {
+                                const points = data.map((v, i) => ({ x: i + 1, y: Number.isFinite(v) ? v : 0 }));
+                                cfg = {
+                                    type: 'scatter',
+                                    data: {
+                                        datasets: [{
+                                            label: vis.title || 'Risk Contributors',
+                                            data: points,
+                                            backgroundColor: palette[0],
+                                            borderColor: palette[0],
+                                            pointRadius: 4,
+                                        }]
+                                    },
+                                    options: {
+                                        responsive: true,
+                                        maintainAspectRatio: false,
+                                        plugins: { legend: { position: 'bottom' } },
+                                        scales: {
+                                            x: { beginAtZero: true, ticks: { stepSize: 1 }, title: { display: true, text: 'Factor index' } },
+                                            y: { beginAtZero: true, suggestedMax: 100, title: { display: true, text: vis.unit || 'relative risk (0–100)' } }
+                                        },
+                                        parsing: false,
+                                        normalized: true,
+                                    }
+                                };
+                            } else {
+                                cfg = {
+                                    type: mode === 'bar' ? 'bar' : 'pie',
+                                    data: {
+                                        labels,
+                                        datasets: [{
+                                            label: vis.title || 'Risk Contributors',
+                                            data,
+                                            backgroundColor: mode === 'bar' ? palette[0] : labels.map((_, i) => palette[i % palette.length]),
+                                            borderColor: mode === 'bar' ? palette[0] : undefined,
+                                            borderWidth: mode === 'bar' ? 1 : 1,
+                                        }]
+                                    },
+                                    options: {
+                                        responsive: true,
+                                        maintainAspectRatio: false,
+                                        plugins: { legend: { position: 'bottom' } },
+                                        scales: mode === 'bar' ? { y: { beginAtZero: true, suggestedMax: 100 } } : {}
+                                    }
+                                };
+                            }
+                            chartInstance = new Chart(ctx, cfg);
+                        });
+                    });
                 }
             }
         } catch (chartErr) {
@@ -657,163 +745,137 @@ function generateAIResponseHTML(response, raw = {}) {
     const riskLevel = response.risk_assessment.category.toLowerCase();
     const convo = raw.conversational_summary || raw.reply;
     const followUps = raw.follow_up_questions || [];
+    const comm = raw.communication_plan || {};
+    const keywords = raw.keywords || [];
+    const rme = raw.risk_management_estimate || null;
+
+    const kfHtml = (response.risk_assessment.key_factors || []).slice(0, 6)
+        .map(k => `<span class="chip">${escapeHtml(k)}</span>`).join('');
+
+    const actions = Array.isArray(response.action_plan)
+        ? response.action_plan
+        : (response.action_plan && Array.isArray(response.action_plan.actions) ? response.action_plan.actions : []);
 
     return `
-        <div class="risk-analysis-response">
-            ${convo ? `
-            <div class="message-text" style="border-left: 4px solid var(--primary-color); background: rgba(59, 130, 246, 0.06); margin-bottom: 1rem;">
-                ${escapeHtml(convo)}
-            </div>` : ''}
-            <!-- Response Header -->
+        <div class="risk-analysis-response response-card">
             <div class="response-header">
                 <div class="supplier-info">
-                    <h3><i class="fas fa-building"></i> ${response.supplier_info.name}</h3>
+                    <div class="entity-title"><i class="fas fa-building"></i> ${escapeHtml(response.supplier_info.name)}</div>
                     <div class="supplier-details">
-                        <span><strong>ID:</strong> ${response.supplier_info.id}</span> | 
-                        <span><strong>Location:</strong> ${response.supplier_info.location}</span> | 
-                        <span><strong>Tier:</strong> ${response.supplier_info.tier}</span>
+                        <span>ID: ${escapeHtml(response.supplier_info.id)}</span>
+                        <span>•</span>
+                        <span>${escapeHtml(response.supplier_info.location)}</span>
+                        <span>•</span>
+                        <span>${escapeHtml(response.supplier_info.tier)}</span>
                     </div>
                 </div>
-                <div class="risk-badge ${riskLevel}">
-                    ${response.risk_assessment.category} Risk
-                </div>
+                <div class="risk-badge ${riskLevel}">${escapeHtml(response.risk_assessment.category)} Risk</div>
             </div>
-            
-            <!-- Risk Score Section -->
-            <div class="risk-score-section">
-                <div class="risk-score-display ${riskLevel}">
-                    ${response.risk_assessment.score}/100
-                </div>
-                <p class="risk-description">${response.risk_assessment.level_description}</p>
-                ${response.risk_assessment.key_factors.length > 0 ? `
-                    <div class="key-factors">
-                        <strong>Key Risk Factors:</strong>
-                        <div class="chips">
-                            ${response.risk_assessment.key_factors.map(k => `<span class="chip">${escapeHtml(k)}</span>`).join('')}
-                        </div>
-                    </div>
-                ` : ''}
-            </div>
-            
-            <!-- Response Sections -->
-            <div class="response-sections">
-                <!-- Action Plan -->
-                ${response.action_plan.length > 0 ? `
-                    <div class="response-section">
-                        <h4 class="section-title">
-                            <i class="fas fa-tasks"></i> Action Plan
-                        </h4>
-                        ${response.action_plan.map(action => {
-                            const pr = (action && action.priority) ? String(action.priority) : 'Medium';
-                            const act = (action && action.action) ? String(action.action) : 'Action';
-                            const owner = (action && action.owner) ? String(action.owner) : 'Unassigned';
-                            const effort = (action && (action.estimated_effort || action.timeline)) ? String(action.estimated_effort || action.timeline) : 'N/A';
-                            return `
-                            <div class="action-item">
-                                <div class="action-priority ${pr.toLowerCase()}">${escapeHtml(pr)}</div>
-                                <div class="action-description"><strong>${escapeHtml(act)}</strong></div>
-                                <div class="action-details">
-                                    <span><strong>Owner:</strong> ${escapeHtml(owner)}</span> | 
-                                    <span><strong>Effort:</strong> ${escapeHtml(effort)}</span>
-                                </div>
-                            </div>
-                        `; }).join('')}
-                    </div>
-                ` : ''}
-                
-                <!-- Timeline -->
-                <div class="response-section">
-                    <h4 class="section-title">
-                        <i class="fas fa-clock"></i> Implementation Timeline
-                    </h4>
-                    <div class="timeline-grid">
-                        ${Object.entries((response && response.timeline && typeof response.timeline === 'object') ? response.timeline : {}).map(([phase, description]) => `
-                            <div class="timeline-card">
-                                <div class="timeline-phase">${escapeHtml(String(phase)).replace('_', ' ').toUpperCase()}</div>
-                                <div class="timeline-description">${escapeHtml(String(description))}</div>
-                            </div>
-                        `).join('')}
-                    </div>
-                </div>
-                
-                <!-- Strategic Recommendations -->
-                ${response.strategic_recommendations.length > 0 ? `
-                    <div class="response-section">
-                        <h4 class="section-title">
-                            <i class="fas fa-lightbulb"></i> Strategic Recommendations
-                        </h4>
-                        <div class="recommendations-grid">
-                            ${response.strategic_recommendations.map(rec => {
-                                if (typeof rec === 'string') {
-                                    return `<div class=\"recommendation-card\">${escapeHtml(rec)}</div>`;
-                                }
-                                const category = rec && rec.category ? `<span class=\"rec-category\">${escapeHtml(String(rec.category))}</span>` : '';
-                                const impactRaw = rec && rec.impact ? String(rec.impact) : '';
-                                const impact = impactRaw ? `<span class=\"rec-impact\" data-impact=\"${escapeHtml(impactRaw.toLowerCase())}\">${escapeHtml(impactRaw)}</span>` : '';
-                                const title = rec && rec.recommendation ? `<div class=\"rec-title\">${escapeHtml(String(rec.recommendation))}</div>` : '';
-                                const details = rec && rec.details ? `<div class=\"rec-details\">${escapeHtml(String(rec.details))}</div>` : '';
-                                return `
-                                    <div class=\"recommendation-card\">
-                                        <div class=\"rec-meta\">${category}${impact}</div>
-                                        ${title}
-                                        ${details}
-                                    </div>
-                                `;
-                            }).join('')}
-                        </div>
-                    </div>
-                ` : ''}
-                
-                <!-- Next Steps -->
-                ${response.next_steps.length > 0 ? `
-                    <div class="response-section">
-                        <h4 class="section-title">
-                            <i class="fas fa-forward"></i> Immediate Next Steps
-                        </h4>
-                        <ul>
-                            ${response.next_steps.map(step => `<li>${escapeHtml(String(step))}</li>`).join('')}
-                        </ul>
-                    </div>
-                ` : ''}
-                
-                <!-- Monitoring -->
-                <div class="response-section">
-                    <h4 class="section-title">
-                        <i class="fas fa-chart-line"></i> Monitoring Plan
-                    </h4>
-                    <div class="monitoring-grid">
-                        <div class="monitoring-card">
-                            <div class="monitoring-title">Frequency</div>
-                            <div class="monitoring-body">${escapeHtml(response.monitoring.frequency)}</div>
-                        </div>
-                        <div class="monitoring-card">
-                            <div class="monitoring-title">Key Metrics</div>
-                            <div class="chips">${response.monitoring.key_metrics.map(m => `<span class="chip">${escapeHtml(m)}</span>`).join('')}</div>
-                        </div>
-                        <div class="monitoring-card">
-                            <div class="monitoring-title">Escalation Triggers</div>
-                            <ul class="list-tight">
-                                ${response.monitoring.escalation_triggers.map(trigger => `<li>${escapeHtml(trigger)}</li>`).join('')}
-                            </ul>
-                        </div>
-                    </div>
-                </div>
 
-                ${followUps.length ? `
-                <div class="response-section">
-                    <h4 class="section-title">
-                        <i class="fas fa-comments"></i> Want me to take this further?
-                    </h4>
-                    <div class="follow-ups">
-                        ${followUps.map(q => `<button class="example-btn" style="margin: 0.25rem 0; display: block;">${escapeHtml(q)}</button>`).join('')}
-                    </div>
-                </div>` : ''}
+            <div class="kpis-grid">
+                <div class="kpi-card">
+                    <div class="kpi-label">Risk Score</div>
+                    <div class="kpi-value ${riskLevel}">${response.risk_assessment.score}</div>
+                    <div class="risk-meter" aria-hidden="true"><div class="bar ${riskLevel}" style="width:${Math.min(100, Math.max(0, Number(response.risk_assessment.score)||0))}%"></div></div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Confidence</div>
+                    <div class="kpi-value">${escapeHtml(String(response.risk_assessment.confidence))}</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="kpi-label">Summary</div>
+                    <div class="kpi-sub">${escapeHtml(String(response.risk_assessment.level_description))}</div>
+                </div>
             </div>
-            
-            <!-- Footer -->
-            <div class="response-footer" style="text-align: center; margin-top: 2rem; padding-top: 1rem; border-top: 1px solid #e5e7eb; font-size: 0.875rem; color: #6b7280;">
-                <p><i class="fas fa-brain"></i> Analysis completed at ${new Date().toLocaleString()}</p>
-                <p>Confidence Level: ${response.risk_assessment.confidence}</p>
+
+            ${kfHtml ? `<div class="tags-row">${kfHtml}</div>` : ''}
+
+            ${convo ? `
+            <div class="section accent-info">
+                <div class="section-title"><i class="fas fa-comment-dots"></i> Highlights</div>
+                <div class="section-body">${escapeHtml(convo)}</div>
+            </div>` : ''}
+
+            ${Array.isArray(keywords) && keywords.length ? `
+            <div class="section">
+                <div class="section-title"><i class="fas fa-hashtag"></i> Keywords</div>
+                <div class="keywords-row">${keywords.map(k=>`<span class="keyword">${escapeHtml(String(k))}</span>`).join('')}</div>
+            </div>` : ''}
+
+            ${actions.length ? `
+            <div class="section">
+                <div class="section-title"><i class="fas fa-list-check"></i> Action Plan</div>
+                <div class="list-rows">
+                    ${actions.map(a => {
+                        const pr = (a && a.priority) ? String(a.priority) : 'Medium';
+                        const act = (a && a.action) ? String(a.action) : 'Action';
+                        const owner = (a && a.owner) ? ` • Owner: ${escapeHtml(String(a.owner))}` : '';
+                        const effort = (a && (a.estimated_effort || a.timeline)) ? ` • ${escapeHtml(String(a.estimated_effort || a.timeline))}` : '';
+                        const actSafe = escapeHtml(act);
+                        return `<div class="list-row">
+                            <span class="badge ${pr.toLowerCase()}">${escapeHtml(pr)}</span>
+                            <span>${actSafe}</span>
+                            <span class="muted">${owner}${effort}</span>
+                            <span class="row-actions" style="margin-left:auto; display:flex; gap:6px;">
+                                <button class="action-fb" data-fb="effective" title="This worked" aria-label="Effective" data-action="${actSafe}"><i class="fas fa-thumbs-up"></i></button>
+                                <button class="action-fb" data-fb="ineffective" title="This didn’t help" aria-label="Ineffective" data-action="${actSafe}"><i class="fas fa-thumbs-down"></i></button>
+                            </span>
+                        </div>`;
+                    }).join('')}
+                </div>
+            </div>` : ''}
+
+            <div class="section accent-warning">
+                <div class="section-title"><i class="fas fa-clock"></i> Timeline</div>
+                <div class="grid-cards">
+                    ${Object.entries((response && response.timeline && typeof response.timeline === 'object') ? response.timeline : {}).map(([phase, description]) => `
+                        <div class="mini-card">
+                            <div class="mini-title">${escapeHtml(String(phase)).replace('_', ' ').toUpperCase()}</div>
+                            <div class="mini-body">${escapeHtml(String(description))}</div>
+                        </div>
+                    `).join('')}
+                </div>
+            </div>
+
+            ${response.strategic_recommendations.length ? `
+            <div class="section">
+                <div class="section-title"><i class="fas fa-lightbulb"></i> Recommendations</div>
+                <div class="tags-row">
+                    ${response.strategic_recommendations.map(rec => typeof rec === 'string' ? `<span class="chip">${escapeHtml(rec)}</span>` : `<span class="chip">${escapeHtml(String(rec.recommendation || 'Recommendation'))}</span>`).join('')}
+                </div>
+            </div>` : ''}
+
+            ${comm && (comm.frequency || comm.channels || comm.schedule) ? `
+            <div class="section accent-success">
+                <div class="section-title"><i class="fas fa-calendar-check"></i> Communication & Schedule</div>
+                <div class="grid-cards">
+                    ${comm.frequency ? `<div class="mini-card"><div class="mini-title">Cadence</div><div class="mini-body">${escapeHtml(String(comm.frequency))}</div></div>` : ''}
+                    ${Array.isArray(comm.channels) && comm.channels.length ? `<div class="mini-card"><div class="mini-title">Channels</div><div class="mini-body">${comm.channels.map(c=>`<span class=\"chip\">${escapeHtml(String(c))}</span>`).join(' ')}</div></div>` : ''}
+                    ${Array.isArray(comm.schedule) && comm.schedule.length ? `<div class="mini-card"><div class="mini-title">Checkpoints</div><div class="mini-body"><ul class=\"list-tight\">${comm.schedule.map(s=>`<li>${escapeHtml(String(s))}</li>`).join('')}</ul></div></div>` : ''}
+                </div>
+            </div>` : ''}
+
+            ${rme ? `
+            <div class="section accent-danger">
+                <div class="section-title"><i class="fas fa-chart-line"></i> Risk Management Impact (estimate)</div>
+                <div class="grid-cards">
+                    <div class="mini-card"><div class="mini-title">Expected Reduction</div><div class="mini-body">~${escapeHtml(String(rme.expected_reduction_points.min))}-${escapeHtml(String(rme.expected_reduction_points.max))} pts</div></div>
+                    <div class="mini-card"><div class="mini-title">Projected Score</div><div class="mini-body">~${escapeHtml(String(rme.projected_score_after_actions))}</div></div>
+                    <div class="mini-card"><div class="mini-title">Time Window</div><div class="mini-body">${escapeHtml(String(rme.suggested_time_window))}</div></div>
+                </div>
+            </div>` : ''}
+
+            ${followUps.length ? `
+            <div class="section">
+                <div class="section-title"><i class="fas fa-comments"></i> Next?</div>
+                <div class="follow-ups">
+                    ${followUps.map(q => `<button class="example-btn" style="margin: 0.25rem; display: inline-block;">${escapeHtml(q)}</button>`).join('')}
+                </div>
+            </div>` : ''}
+
+            <div class="response-footer muted">
+                <span><i class="fas fa-clock"></i> ${new Date().toLocaleString()}</span>
+                ${raw.client_response_time_ms ? `<span style="margin-left: 1rem;"><i class="fas fa-tachometer-alt"></i> Response time: ${raw.client_response_time_ms}ms</span>` : ''}
             </div>
         </div>
     `;
@@ -866,26 +928,8 @@ function generateFastResponseHTML(raw) {
     // Include both the original message and the fast fingerprint so full analysis can reuse prediction
     const origMsg = raw.request_message ? String(raw.request_message) : '';
     const anchorFp = raw.anchor_fp ? String(raw.anchor_fp) : '';
-    const fullBtn = `<button class="full-btn" data-full="1" data-orig="${escapeHtml(origMsg)}" data-anchor="${escapeHtml(anchorFp)}" style="margin-top: 0.75rem;">Show full analysis</button>`;
-
-    setTimeout(() => {
-        document.querySelectorAll('button[data-full="1"]').forEach(btn => {
-            if (btn.dataset.bound === '1') return;
-            btn.dataset.bound = '1';
-            btn.addEventListener('click', () => {
-                const text = btn.getAttribute('data-orig');
-                const fp = btn.getAttribute('data-anchor');
-                if (text && text.trim()) {
-                    sendFullAnalysis(text, fp);
-                } else {
-                    const lastUser = [...messageHistory].reverse().find(m => m.type === 'user');
-                    if (lastUser) {
-                        sendFullAnalysis(lastUser.message, fp || undefined);
-                    }
-                }
-            });
-        });
-    }, 0);
+    // In full-response mode, we don't render a "Show full analysis" button
+    const fullBtn = '';
 
     return `
         <div class="risk-analysis-response">
@@ -1314,8 +1358,9 @@ async function sendFullAnalysis(originalMessage, anchorFp) {
         isProcessing = true;
         setTypingLabel('Deep analysis…');
         showTyping();
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 30000);
+    const controller = new AbortController();
+    // Allow longer processing time on the server for full analysis
+    const timeoutId = setTimeout(() => controller.abort(), 90000);
         const body = {
             message: originalMessage,
             session_id: sessionId || generateUUID(),
@@ -1331,7 +1376,7 @@ async function sendFullAnalysis(originalMessage, anchorFp) {
         const response = await fetch(CHAT_ENDPOINTS.chat, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
+            body: JSON.stringify({ ...body, org: getOrgNamespace() }),
             signal: controller.signal
         });
         clearTimeout(timeoutId);
@@ -1358,6 +1403,38 @@ async function sendFullAnalysis(originalMessage, anchorFp) {
         }
     } catch (e) {
         console.error('Full analysis request failed:', e);
+        // Retry once on AbortError with a lighter request (no live, shorter think)
+        if (e && e.name === 'AbortError') {
+            try {
+                const retryController = new AbortController();
+                const retryTimeout = setTimeout(() => retryController.abort(), 25000);
+                const retryBody = {
+                    message: originalMessage,
+                    session_id: sessionId || generateUUID(),
+                    remember: CHAT_CONFIG.REMEMBER_DEFAULT,
+                    think_ms: 200,
+                    fast: false,
+                    use_live: false,
+                    history: messageHistory.slice(-4).map(h => ({ type: h.type, message: h.message, response_summary: h.response?.conversational_summary }))
+                };
+                if (anchorFp) retryBody.anchor_fp = anchorFp;
+                const retryResp = await fetch(CHAT_ENDPOINTS.chat, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(retryBody),
+                    signal: retryController.signal
+                });
+                clearTimeout(retryTimeout);
+                if (retryResp.ok) {
+                    const retryJson = await retryResp.json();
+                    addAIResponse(retryJson);
+                    messageHistory.push({ type: 'assistant', response: retryJson, timestamp: new Date().toISOString() });
+                    return;
+                }
+            } catch (retryErr) {
+                console.warn('Full analysis retry also failed:', retryErr);
+            }
+        }
         showErrorMessage('Failed to fetch full analysis.');
     } finally {
         isProcessing = false;
@@ -1386,6 +1463,47 @@ function bindExampleButtonsWithin(container) {
                 messageInput.value = '';
                 updateCharCounter();
                 updateSendButton();
+            }
+        });
+    });
+    // Bind feedback buttons
+    const fbBtns = container.querySelectorAll('button.action-fb');
+    fbBtns.forEach(btn => {
+        if (btn.dataset.bound === '1') return;
+        btn.dataset.bound = '1';
+        btn.addEventListener('click', async () => {
+            try {
+                const outcome = btn.getAttribute('data-fb');
+                const actionText = btn.getAttribute('data-action') || '';
+                // Find the closest assistant message to read raw response for context
+                const rootMsg = btn.closest('.message.assistant');
+                // Attempt to locate the latest assistant response object in messageHistory
+                const lastAssistant = [...messageHistory].reverse().find(m => m.type === 'assistant' && m.response && (m.response.profile_context || m.response.supplier_info));
+                const ctx = lastAssistant?.response?.profile_context || null;
+                const context_key = ctx && ctx.context_key ? ctx.context_key : null;
+                if (!context_key && !getOrgNamespace()) {
+                    showNotification('No context yet. Send a query first.', 'warning');
+                    return;
+                }
+                const payload = {
+                    context_key: context_key || 'default',
+                    action_text: actionText,
+                    outcome: outcome,
+                    org: getOrgNamespace()
+                };
+                const resp = await fetch(`${CHAT_CONFIG.API_BASE_URL}/api/feedback`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (resp.ok) {
+                    showNotification('Thanks! I will learn from that.', 'success');
+                } else {
+                    showNotification('Could not record feedback.', 'warning');
+                }
+            } catch (err) {
+                console.warn('Feedback failed:', err);
+                showNotification('Feedback failed. Try later.', 'error');
             }
         });
     });

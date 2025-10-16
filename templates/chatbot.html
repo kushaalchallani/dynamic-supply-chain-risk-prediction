@@ -22,7 +22,7 @@
                     <h1>AI Risk Assistant</h1>
                     <p class="status" id="chatStatus">
                         <span class="status-indicator online"></span>
-                        Chat or describe your scenario — supplier or route
+                        Describe your shipping route (from → to)
                     </p>
                 </div>
                 <div class="header-actions">
@@ -79,28 +79,26 @@
                 </div>
                 <div class="message-content">
                     <div class="message-text">
-                        <h3>👋 Hi! I'm your AI Supply Chain Risk Assistant</h3>
-                        <p>I can analyze both <strong>supplier risks</strong> and <strong>shipping route risks</strong> using natural language. Just describe your scenario and I'll provide:</p>
+                        <h3>👋 Hi! I'm your AI Shipping Route Risk Assistant</h3>
+                        <p>I analyze <strong>shipping route risks</strong> between any two locations. Just tell me your origin and destination, and I'll provide:</p>
                         <ul>
                             <li>📊 <strong>Risk Score</strong> (0-100 scale)</li>
                             <li>🎯 <strong>Risk Category</strong> (Low/Medium/High)</li>
+                            <li>🌍 <strong>Route Analysis</strong> (Distance, shipping mode, lead times)</li>
+                            <li>🌦️ <strong>Weather & Geopolitical Factors</strong></li>
                             <li>📋 <strong>Detailed Action Plan</strong></li>
                             <li>⏰ <strong>Implementation Timeline</strong></li>
-                            <li>💡 <strong>Strategic Recommendations</strong></li>
-                            <li>🚢 <strong>Route Analysis</strong> (Shipping costs, seasonal factors)</li>
+                            <li>� <strong>Strategic Recommendations</strong></li>
                         </ul>
                         
                         <div class="example-prompts">
-                            <p><strong>Try supplier analysis:</strong></p>
+                            <p><strong>Try these routes:</strong></p>
                             <div class="prompt-examples">
-                                <button class="example-btn">Analyze TechCorp from China, Tier 1 supplier with good delivery but high costs</button>
-                                <button class="example-btn">Evaluate ManufacturingPlus in India, financial issues but quality products</button>
-                            </div>
-                            
-                            <p><strong>Try route analysis:</strong></p>
-                            <div class="prompt-examples">
-                                <button class="example-btn">Shipping from Chennai to Japan, electronics components</button>
-                                <button class="example-btn">Route Mumbai to Singapore, monsoon season concerns</button>
+                                <button class="example-btn">Route from India to China</button>
+                                <button class="example-btn">Ship from Mumbai to Singapore</button>
+                                <button class="example-btn">From Chennai to Tokyo, Japan</button>
+                                <button class="example-btn">Route Shanghai to Germany</button>
+                                <button class="example-btn">Send package from USA to Australia</button>
                             </div>
                         </div>
                     </div>
@@ -128,7 +126,7 @@
                     <div class="input-wrapper">
                         <textarea 
                             id="messageInput" 
-                            placeholder="Describe your supplier... (e.g., 'Analyze XYZ Corp from China, good quality but delivery issues')"
+                            placeholder="Describe your route... (e.g., 'Route from India to China' or 'Ship from Mumbai to Singapore')"
                             rows="1"
                             maxlength="1000"
                         ></textarea>
