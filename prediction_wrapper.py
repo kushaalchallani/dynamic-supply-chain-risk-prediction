@@ -67,28 +67,36 @@ class CustomDataPredictor:
         Maps web app feature names to model feature names
         """
         try:
-            # Map web app features to model features (new feature names)
+            # Map web-friendly names to training feature names
+            # Web/UI synonyms -> model/training columns
             feature_mapping = {
-                # These are already in the correct format
-                'financial_health_score': 'financial_health_score',
-                'inventory_turnover': 'inventory_turnover',
-                'lead_time_days': 'lead_time_days',
-                'weather_impact_score': 'weather_impact_score'
+                'financial_health_score': 'financial_health',
+                'inventory_turnover': 'annual_volume',
+                'lead_time_days': 'lead_time',
+                'weather_impact_score': 'weather_risk',
             }
-            
-            # Create base feature dict with defaults (new feature names)
+
+            # Create base feature dict with defaults (training column names)
+            # Keep this aligned with feature_columns saved during training
             model_features = {
-                'financial_health_score': 75.0,
+                'annual_volume': 2_000_000.0,
                 'delivery_performance': 85.0,
                 'quality_score': 80.0,
-                'price_volatility': 8.0,
+                'financial_health': 75.0,
                 'geopolitical_risk': 15.0,
-                'weather_impact_score': 10.0,
-                'lead_time_days': 20.0,
-                'inventory_turnover': 5.0
+                'weather_risk': 10.0,
+                # Optional route-aware features (present after route-aware retraining)
+                'route_max_weather_risk': 12.0,
+                'route_distance_km': 1000.0,
+                'route_waypoint_count': 4.0,
+                'lead_time': 20.0,
+                'price_volatility': 8.0,
+                # Encoded categorical placeholders; will be set below
+                'country_encoded': 0,
+                'tier_encoded': 0,
             }
             
-            # Update with mapped input data
+            # Update with mapped input data (web-friendly -> training names)
             for web_feature, model_feature in feature_mapping.items():
                 if web_feature in input_data:
                     model_features[model_feature] = float(input_data[web_feature])
@@ -100,7 +108,7 @@ class CustomDataPredictor:
             
             # Handle categorical features
             country = str(input_data.get('country', 'USA'))
-            supplier_tier = str(input_data.get('supplier_tier', 'Tier 1'))
+            supplier_tier = str(input_data.get('supplier_tier', input_data.get('tier', 'Tier 1')))
             
             # Encode categorical features (handle unseen values and empty classes)
             def _safe_encode(encoder, value: str, fallback: str) -> int:
@@ -122,11 +130,11 @@ class CustomDataPredictor:
                         return 0
 
             country_encoded = _safe_encode(self.country_encoder, country, 'USA')
-            if country_encoded == 0 and country not in getattr(self.country_encoder, 'classes_', []):
+            if country not in getattr(self.country_encoder, 'classes_', []):
                 logger.warning(f"Unknown country '{country}', using fallback")
 
             tier_encoded = _safe_encode(self.tier_encoder, supplier_tier, 'Tier 1')
-            if tier_encoded == 0 and supplier_tier not in getattr(self.tier_encoder, 'classes_', []):
+            if supplier_tier not in getattr(self.tier_encoder, 'classes_', []):
                 logger.warning(f"Unknown tier '{supplier_tier}', using fallback")
             
             model_features['country_encoded'] = int(country_encoded)
@@ -136,6 +144,11 @@ class CustomDataPredictor:
             feature_vector = pd.DataFrame([model_features])
             
             # Ensure columns are in the same order as training
+            # If new model expects extra route features, they will be in self.feature_columns.
+            # Fill any missing columns with zeros/defaults and drop extras safely.
+            for col in self.feature_columns:
+                if col not in feature_vector.columns:
+                    feature_vector[col] = 0.0
             feature_vector = feature_vector[self.feature_columns]
             
             # Scale features
