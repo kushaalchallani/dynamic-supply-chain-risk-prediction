@@ -347,10 +347,12 @@ def chatbot_page():
 
 # Import prediction helper
 try:
-    from src.supply_chain_risk_prediction.pipelines.prediction_pipeline import CustomDataPredictor
+    from prediction_wrapper import get_predictor
+    predictor = get_predictor()
+    logger.info("Successfully loaded compatible predictor")
 except Exception as e:
-    logger.error(f"Failed importing CustomDataPredictor: {e}")
-    CustomDataPredictor = None  # type: ignore
+    logger.error(f"Failed importing predictor: {e}")
+    predictor = None
 
 def estimate_distance(origin, destination):
     """Estimate distance between locations (in km)"""
@@ -1866,13 +1868,10 @@ def chat_analyze():
                 memory_used = True
                 memory_fields.extend(filled)
 
-        if CustomDataPredictor is None:
+        if predictor is None:
             return jsonify({'success': False, 'error': 'Prediction system not available'}), 500
 
-        # Lazy-init predictor if missing
-        global predictor
-        if predictor is None:
-            predictor = CustomDataPredictor()
+        # Predictor is already initialized at module level
 
         # Recompute turn index using session history depth
         try:
@@ -2377,18 +2376,7 @@ def download_real_dataset():
         return jsonify({'success': False, 'error': f"Failed to serve dataset: {str(e)}"}), 500
 
 # Initialize predictor at module level so it's available in all routes
-def initialize_predictor():
-    """Initialize a global predictor instance using CustomDataPredictor."""
-    try:
-        if CustomDataPredictor is None:
-            logger.error("CustomDataPredictor is not available")
-            return None
-        return CustomDataPredictor()
-    except Exception as e:
-        logger.error(f"Error initializing predictor: {e}")
-        return None
-
-predictor = initialize_predictor()
+# predictor is already initialized above
 
 if __name__ == '__main__':
     if predictor:

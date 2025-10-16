@@ -1,53 +1,83 @@
-# Dynamic Supply Chain Risk Prediction - Phase 4 ✅
+# Dynamic Supply Chain Risk Prediction System 🚀
 
-This project implements AI/ML models for dynamic supply chain risk prediction with a professional, organized structure.
+AI-powered supply chain risk prediction with real-time analysis and interactive web interface.
 
-## 🏗️ Project Structure
+## Quick Start
 
-```
-supply_chain_risk_prediction/
-├── src/
-│   └── supply_chain_risk_prediction/
-│       ├── components/          # ML pipeline components
-│       ├── models/              # ML model implementations
-│       │   ├── risk_scorer.py   # ✅ Core risk scoring model
-│       │   ├── anomaly_detector.py
-│       │   ├── nlp_analyzer.py  # ✅ NLP pipeline
-│       │   └── geolocation_tagger.py
-│       ├── data/                # Data processing modules
-│       │   ├── synthetic_data.py # ✅ Synthetic data generation
-│       │   └── data_loader.py
-│       ├── utils/               # Utility functions
-│       ├── config/              # Configuration management
-│       └── pipelines/           # Training & prediction pipelines
-├── config/
-│   └── config.yaml             # ✅ Configuration file
-├── params.yaml                 # ✅ Model hyperparameters
-├── artifacts/                  # Generated data and models
-├── research/                   # Jupyter notebooks for experiments
-├── templates/                  # Web UI templates (Phase 5)
-├── static/                     # Static web assets (Phase 5)
-├── main.py                     # ✅ Main application entry point
-├── app.py                      # Web application (Phase 5)
-└── requirements.txt            # ✅ Python dependencies
+### Web Application (Recommended)
+```bash
+# Install dependencies
+pip install -r requirements.txt
+
+# Start the web application
+python web_app.py
+
+# Access the interface
+# Main Dashboard: http://localhost:5000
+# Chatbot Interface: http://localhost:5000/chatbot
+# API Health: http://localhost:5000/api/health
 ```
 
+### Command Line Interface
+```bash
+# Train models
+python main.py --train
 
+# Make predictions  
+python main.py --predict
 
-### ✅ **Completed Components:**
+# Full pipeline
+python main.py --all
+```
 
-1. **🏗️ Project Structure** - Professional, organized directory structure
-2. **🤖 Risk Scoring Model** - Ensemble ML model with RandomForest, XGBoost, Logistic Regression
-3. **📊 Synthetic Data Generation** - Realistic historical disruption data (5,000+ samples)
-4. **📝 NLP Pipeline** - Text analysis for extracting risk signals from news/social media
+Note on large files: this repo ignores generated artifacts and virtual environments (artifacts/, venv/, datasets, logs). After a fresh clone, please create a venv, install dependencies, and (optionally) regenerate model artifacts:
 
-### 🎯 **Key Features Implemented:**
+```bash
+# Windows PowerShell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 
-**AI/ML Models:**
-- Multi-algorithm ensemble risk scoring
-- Advanced feature engineering (weather, geopolitical, supplier, trade)
-- Cross-validation and performance metrics
-- Model persistence and loading
+# (Optional) create minimal model artifacts locally
+python retrain_model.py
+
+# Run the web app
+python web_app.py
+```
+
+## 🏗️ Project Architecture
+
+```
+dynamic-supply-chain-risk-prediction/
+├── 📁 src/                              # Core ML pipeline
+├── 📁 static/ & templates/              # Web interface
+├── 📁 artifacts/                        # Trained models & data
+├── 🐍 web_app.py                       # Flask web application  
+├── 🐍 main.py                          # CLI interface
+├── 🐍 prediction_wrapper.py            # Model integration
+├── 📋 requirements.txt                  # Dependencies
+└── 📊 real_supply_chain_data.csv       # Training dataset
+```
+
+## ✅ Key Features
+
+**🤖 AI/ML Capabilities:**
+- Ensemble ML models (Random Forest, XGBoost)
+- Real-time risk scoring (0-100 scale)
+- Advanced feature engineering
+- Categorical encoding & data preprocessing
+
+**🌐 Web Interface:**
+- Interactive dashboard with charts
+- Real-time supplier risk analysis
+- AI-powered chatbot for supply chain queries
+- REST API endpoints for integration
+
+**📊 Risk Assessment:**
+- Multi-factor risk analysis
+- Geopolitical & weather risk integration
+- Supplier performance metrics
+- Financial health scoring
 
 **Synthetic Data Generation:**
 - Weather events (typhoons, hurricanes, floods)  

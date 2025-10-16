@@ -137,6 +137,11 @@ models/
 *.h5
 *.pb
 *.onnx
+*.bin
+*.pt
+*.pth
+*.safetensors
+wandb/
 
 # Data files
 *.csv
@@ -145,6 +150,13 @@ models/
 *.feather
 data/
 datasets/
+downloads/
+cache/
+tmp/
+*.zip
+*.tar
+*.tar.gz
+*.7z
 
 # Log files
 logs/
