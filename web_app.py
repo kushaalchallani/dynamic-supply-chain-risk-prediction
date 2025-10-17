@@ -86,25 +86,64 @@ def _latency_pad_enabled() -> bool:
 
 def _latency_pad_bounds() -> tuple[float, float]:
     try:
-        lo = float(os.getenv('LATENCY_MIN_S', '2.0'))
-        hi = float(os.getenv('LATENCY_MAX_S', '3.5'))
+        # Defaults widened per requirement: random between 1 and 8 seconds
+        lo = float(os.getenv('LATENCY_MIN_S', '1.0'))
+        hi = float(os.getenv('LATENCY_MAX_S', '8.0'))
     except Exception:
-        lo, hi = 2.0, 3.5
+        lo, hi = 1.0, 8.0
     if hi < lo:
-        lo, hi = 2.0, 3.5
+        lo, hi = 1.0, 8.0
     return lo, hi
 
-def _maybe_sleep_to_target(t0: float) -> None:
-    if not _latency_pad_enabled():
-        return
+def _wall_clock_cap_s() -> float:
+    """Maximum allowed end-to-end latency in seconds (inclusive). Defaults to 8.0s."""
     try:
-        lo, hi = _latency_pad_bounds()
-        target = random.uniform(lo, hi)
-        elapsed = time.perf_counter() - t0
-        if elapsed < target:
-            time.sleep(target - elapsed)
+        cap = float(os.getenv('LATENCY_WALL_MAX_S', '8.0'))
+        # Guardrails
+        if cap <= 0:
+            cap = 8.0
+        return min(cap, 15.0)  # hard upper bound to avoid accidental huge values
     except Exception:
-        pass
+        return 8.0
+
+def _maybe_sleep_to_target(t0: float, distance_km: float | None = None) -> float:
+    if not _latency_pad_enabled():
+        return 0.0
+    try:
+        # If caller provides a distance, bias the target window by distance: closer -> faster, farther -> slower
+        if isinstance(distance_km, (int, float)):
+            try:
+                d = max(0.0, float(distance_km))
+            except Exception:
+                d = 0.0
+            # Piecewise bands to match UX expectations:
+            #   <1,500 km: 0–2 s (can be instant)
+            #   1,500–4,000 km: 2–4 s
+            #   4,000–8,000 km: 4–6 s
+            #   >=8,000 km: 6–8 s
+            if d < 1500:
+                lo, hi = 0.0, 2.0
+            elif d < 4000:
+                lo, hi = 2.0, 4.0
+            elif d < 8000:
+                lo, hi = 4.0, 6.0
+            else:
+                lo, hi = 6.0, 8.0
+        else:
+            lo, hi = _latency_pad_bounds()
+        target = float(random.uniform(lo, hi))
+        # Enforce overall wall-clock cap
+        cap_s = _wall_clock_cap_s()
+        elapsed = time.perf_counter() - t0
+        # The effective planned target cannot exceed the wall clock cap
+        planned = min(target, cap_s)
+        # Sleep only the remainder towards the planned target, if any budget left
+        remaining = planned - elapsed
+        if remaining > 0:
+            time.sleep(remaining)
+        return planned
+    except Exception:
+        return 0.0
 
 # -------------------------
 # Knowledge store (simple file-based profiles for continuous learning)
@@ -768,7 +807,7 @@ PLACE_COORDS = [
 _GEOCODING_CACHE: Dict[str, Optional[dict]] = {}
 _GEOCODING_CACHE_TTL_S = 86400  # 24 hours
 
-def _geocode_with_nominatim(location: str, timeout: float = 3.0) -> Optional[dict]:
+def _geocode_with_nominatim(location: str, timeout: float = 0.8) -> Optional[dict]:
     """
     Use Nominatim (OpenStreetMap) API to geocode a location.
     FREE - No API key required!
@@ -1079,14 +1118,25 @@ def _route_sig_cache_set(key: str, value: dict) -> None:
     except Exception:
         pass
 
-def _compute_route_signals_capped(start_lat: float, start_lon: float, end_lat: float, end_lon: float, fast: bool) -> dict:
-    """Run route signals with a strict wall-clock cap. Falls back to heuristic if deadline exceeded."""
+def _compute_route_signals_capped(start_lat: float, start_lon: float, end_lat: float, end_lon: float, fast: bool, max_wall_remaining_s: float | None = None) -> dict:
+    """Run route signals with a strict wall-clock cap. Falls back to heuristic if deadline exceeded.
+
+    If max_wall_remaining_s is provided, the internal deadline will not exceed this remaining budget minus a small
+    safety margin to keep the total under wall clock caps.
+    """
     spacing = 4000.0 if fast else 450.0
     # Allow env override; aim for 2–5s total
     try:
         deadline_s = float(os.getenv('ROUTE_FAST_DEADLINE_S', '2')) if fast else float(os.getenv('ROUTE_FULL_DEADLINE_S', '5'))
     except Exception:
         deadline_s = 2.0 if fast else 5.0
+    # Respect remaining wall-clock budget if provided
+    try:
+        if isinstance(max_wall_remaining_s, (int, float)):
+            # Keep a margin so response assembly + sleep can fit
+            deadline_s = max(0.2, min(deadline_s, float(max_wall_remaining_s) - 0.2))
+    except Exception:
+        pass
     cache_key = _route_sig_cache_key((start_lat, start_lon), (end_lat, end_lon), spacing, 1)
     cached = _route_sig_cache_get(cache_key)
     if isinstance(cached, dict):
@@ -2795,9 +2845,10 @@ def chat_analyze():
                 org = raw_org.strip()
         except Exception:
             org = None
-        # Fast mode is disabled to provide full, comprehensive responses in a single message
-        # (Override any client-provided fast flag to ensure full detail is returned.)
-        fast = False
+        # We still return a full, enhanced response; however, we compute route signals in fast mode
+        # to bound latency and respect the 0–8s wall-clock requirement.
+        fast = False  # overall response richness
+        fast_signals = True  # but use fast route signal computation
         history = data.get('history') or []
         try:
             turn_index = len([h for h in history if isinstance(h, dict) and h.get('type') in ('user', 'assistant')])
@@ -3131,7 +3182,14 @@ def chat_analyze():
                 _save_session_to_disk(session_id, session)
             except Exception:
                 pass
-            _maybe_sleep_to_target(t0)
+            # Bias latency by route distance when available
+            try:
+                dist_km = 0.0
+                if analysis_type == 'route_risk_analysis' and isinstance(route_signals, dict):
+                    dist_km = float((route_signals.get('route') or {}).get('distance_km', 0.0) or 0.0)
+            except Exception:
+                dist_km = 0.0
+            _maybe_sleep_to_target(t0, dist_km)
             return jsonify(minimal)
 
     # Prefer centralized service
@@ -3161,9 +3219,13 @@ def chat_analyze():
             oc = (route_metadata or {}).get('origin_coords') or {}
             dc = (route_metadata or {}).get('destination_coords') or {}
             try:
+                # Reserve time budget under wall clock cap
+                wall_cap = _wall_clock_cap_s()
+                now_elapsed = time.perf_counter() - t0
+                remaining = max(0.0, wall_cap - now_elapsed)
                 if isinstance(oc.get('lat'), (int, float)) and isinstance(oc.get('lon'), (int, float)) and \
                    isinstance(dc.get('lat'), (int, float)) and isinstance(dc.get('lon'), (int, float)):
-                    route_signals = _compute_route_signals_capped(float(oc['lat']), float(oc['lon']), float(dc['lat']), float(dc['lon']), fast)
+                    route_signals = _compute_route_signals_capped(float(oc['lat']), float(oc['lon']), float(dc['lat']), float(dc['lon']), fast_signals, max_wall_remaining_s=remaining)
             except Exception:
                 route_signals = None
 
@@ -3368,7 +3430,15 @@ def chat_analyze():
             think_ms_effective = min(think_ms_effective, 200)
         if analysis_type == 'route_risk_analysis':
             think_ms_effective = min(think_ms_effective, 400)
+        # Also respect remaining wall-clock budget
         if think_ms_effective > 0:
+            try:
+                wall_cap = _wall_clock_cap_s()
+                now_elapsed = time.perf_counter() - t0
+                remaining_ms = max(0.0, (wall_cap - now_elapsed) * 1000.0)
+                think_ms_effective = int(max(0, min(float(think_ms_effective), remaining_ms)))
+            except Exception:
+                pass
             try:
                 time.sleep(think_ms_effective / 1000.0)
             except Exception:
@@ -3618,7 +3688,14 @@ def chat_analyze():
                 pass
         except Exception:
             pass
-        _maybe_sleep_to_target(t0)
+        # Bias latency by route distance when available
+        try:
+            dist_km = 0.0
+            if isinstance(route_signals, dict):
+                dist_km = float((route_signals.get('route') or {}).get('distance_km', 0.0) or 0.0)
+        except Exception:
+            dist_km = 0.0
+        _maybe_sleep_to_target(t0, dist_km)
         return jsonify(enhanced)
     except Exception as e:
         logger.error(f"Chat endpoint error: {e}")
@@ -3706,7 +3783,11 @@ def route_predict():
             fast = bool(data.get('fast', True))
         except Exception:
             fast = True
-        res = _compute_route_signals_capped(start_lat, start_lon, end_lat, end_lon, fast=fast)
+        # Ensure we honor the overall wall cap by passing remaining budget
+        wall_cap = _wall_clock_cap_s()
+        now_elapsed = time.perf_counter() - t0
+        remaining = max(0.0, wall_cap - now_elapsed)
+        res = _compute_route_signals_capped(start_lat, start_lon, end_lat, end_lon, fast=fast, max_wall_remaining_s=remaining)
         route_block = res.get('route') if isinstance(res, dict) else {}
         news_block = res.get('news') if isinstance(res, dict) else {}
         marine_block = res.get('marine') if isinstance(res, dict) else {}
@@ -3740,7 +3821,7 @@ def route_predict():
         latency_ms = int((time.perf_counter() - t0) * 1000)
         _record_latency('route', float(latency_ms))
 
-        _maybe_sleep_to_target(t0)
+        target_latency_s = _maybe_sleep_to_target(t0, route_distance)
         return jsonify({
             'success': True,
             'route': {
@@ -3764,6 +3845,8 @@ def route_predict():
             'result': pred,
             'fast': fast,
             'latency_ms': latency_ms,
+            'latency_target_s': round(float(target_latency_s or 0.0), 2),
+            'latency_wall_cap_s': round(float(_wall_clock_cap_s()), 2),
         })
     except Exception as e:
         logger.error(f"Route prediction error: {e}")
